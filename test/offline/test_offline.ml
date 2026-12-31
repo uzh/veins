@@ -372,6 +372,99 @@ let test_connection_test_hides_the_password () =
   Lwt.return (Alcotest.(check int) "nothing registered" before (registered ()))
 ;;
 
+(* A password in the URL's query shows in no error veins renders, nor in its
+   log. *)
+let test_errors_hide_query_passwords () =
+  let%lwt socket, port = Net.listen () in
+  let%lwt () = Net.close_quietly socket in
+  let secrets = [ "s3cr3t-q"; "s3cr3t-ssl"; "s3cr3t-ui" ] in
+  let hidden name message =
+    CCList.iter
+      (fun secret ->
+         Alcotest.(check bool)
+           (Format.asprintf "%s: %s without %s" name message secret)
+           false
+           (CCString.mem ~sub:secret message))
+      secrets
+  in
+  let logged = Buffer.create 256 in
+  let reporter = Logs.reporter ()
+  and level = Logs.level () in
+  let formatter = Format.formatter_of_buffer logged in
+  Logs.set_reporter (Logs.format_reporter ~app:formatter ~dst:formatter ());
+  Logs.set_level ~all:true (Some Logs.Debug);
+  let label = Label.create "veins_query_password" in
+  let no_driver = Label.create "veins_query_password_no_driver" in
+  let add label url = Backoff.Pool.add (Database.create label (Url.create url)) in
+  let query = "password=s3cr3t-q&sslpassword=s3cr3t-ssl" in
+  add label (Format.asprintf "mariadb://user:s3cr3t-ui@127.0.0.1:%d/x?%s" port query);
+  add no_driver (Format.asprintf "nodriver://user:s3cr3t-ui@x/y?%s" query);
+  let returned name = function
+    | Ok () -> Alcotest.failf "%s: expected an error" name
+    | Error error -> hidden name (Error.show error)
+  in
+  let%lwt () =
+    Lwt.finalize
+      (fun () ->
+         let%lwt () =
+           Lwt_list.iter_s
+             (fun label ->
+                let name = Label.show label in
+                let find () =
+                  Backoff.find (Backoff.label_ctx ~role:Role.owner label) ping ()
+                in
+                let%lwt () =
+                  expect name find (fun exn ->
+                    hidden (name ^ ": raised") (Printexc.to_string exn);
+                    match exn with
+                    | Error.Failed { Error.error; _ } ->
+                      hidden
+                        (name ^ ": Caqti.Error.Exn")
+                        (Printexc.to_string (Caqti.Error.Exn error));
+                      let shown = Error.show_caqti error in
+                      hidden (name ^ ": show_caqti") shown;
+                      Alcotest.(check bool)
+                        (name ^ ": the URL is still named")
+                        true
+                        (CCString.mem ~sub:"password=***" shown)
+                    | exn ->
+                      Alcotest.failf "expected Failed, got %s" (Printexc.to_string exn))
+                in
+                returned (name ^ ": connect") (Backoff.Pool.connect label);
+                let%lwt pinged = Backoff.Pool.ping label in
+                Lwt.return (returned (name ^ ": ping") pinged))
+             [ label; no_driver ]
+         in
+         Format.pp_print_flush formatter ();
+         let logged = Buffer.contents logged in
+         CCList.iter
+           (fun sub ->
+              Alcotest.(check bool) ("logged: " ^ sub) true (CCString.mem ~sub logged))
+           [ "Disconnect pool"; "Failed to connect" ];
+         Lwt.return (hidden "log" logged))
+      (fun () ->
+         Logs.set_reporter reporter;
+         Logs.set_level ~all:true level;
+         Backoff.Pool.drop label;
+         Backoff.Pool.drop no_driver;
+         Lwt.return_unit)
+  in
+  Lwt.return_unit
+;;
+
+(* Without a password in the query, an error reads as Caqti prints it. *)
+let test_show_caqti_keeps_the_rest () =
+  let error uri =
+    Caqti.Error.connect_failed ~uri:(Uri.of_string uri) (Caqti.Error.Msg "refused")
+  in
+  CCList.iter
+    (fun uri ->
+       let error = error uri in
+       Alcotest.(check string) uri (Caqti.Error.show error) (Error.show_caqti error))
+    [ "mariadb://user:pw@x/y"; "postgresql://user@x/y?connect_timeout=5"; "" ];
+  Lwt.return_unit
+;;
+
 (* A failed test of the registered database is its connection issue; testing
    other URLs for its label, or a database in another status, changes
    nothing. *)
@@ -886,6 +979,8 @@ let () =
                "Connection.test fails without leaking the password"
                `Quick
                test_connection_test_hides_the_password
+           ; case "errors hide query passwords" `Quick test_errors_hide_query_passwords
+           ; case "show_caqti keeps the rest" `Quick test_show_caqti_keeps_the_rest
            ; case
                "Pool.test tracks the connection issue"
                `Quick

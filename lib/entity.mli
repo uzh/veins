@@ -130,6 +130,10 @@ module Url : sig
   val create : string -> t
   val to_uri : t -> Uri.t
 
+  (** The URI with its [password] and [sslpassword] query parameters masked;
+      the userinfo is left as it is. *)
+  val mask_query : Uri.t -> Uri.t
+
   (** {!to_uri} for connecting. caqti-driver-postgresql connects with libpq's
       blocking [PQconnectdb], which holds up the whole Lwt loop until the
       handshake is done, and libpq waits indefinitely by default: PostgreSQL

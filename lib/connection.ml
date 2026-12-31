@@ -182,7 +182,7 @@ let without_fk_checks (module C : Caqti_lwt.CONNECTION) f =
       | Error error ->
         Lwt.return
           (Log.err (fun m ->
-             m "Failed to turn foreign key checks back on: %a" Caqti.Error.pp error))
+             m "Failed to turn foreign key checks back on: %a" Error.pp_caqti error))
     in
     (match%lwt C.exec disable_fk_checks () with
      | Error _ as error -> Lwt.return error

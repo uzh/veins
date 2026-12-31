@@ -1,3 +1,16 @@
+(* Caqti's printer masks the userinfo password only. *)
+let show_caqti error =
+  let show_uri = Format.asprintf "%a" Caqti.Error.pp_uri in
+  let uri = Caqti.Error.uri error in
+  let shown = show_uri uri in
+  let message = Caqti.Error.show error in
+  if CCString.is_empty shown
+  then message
+  else CCString.replace ~sub:shown ~by:(show_uri (Entity.Url.mask_query uri)) message
+;;
+
+let pp_caqti fmt error = Format.pp_print_string fmt (show_caqti error)
+
 type t =
   | Connection_failed of string
   | Acquire_timeout of string
@@ -73,8 +86,9 @@ let () =
            Entity.Login.pp
            login
            (CCOption.map_or ~default:"" (Format.asprintf ", role %s") role)
-           Caqti.Error.pp
+           pp_caqti
            error)
+    | Caqti.Error.Exn error -> Some (show_caqti error)
     | _ -> None)
 ;;
 

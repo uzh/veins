@@ -140,7 +140,9 @@ module Step : sig
           unique across the application and never change once deployed.
           [None] takes {!Id.derive} of the migration's namespace and the
           step's position, so steps must then only ever be appended. *)
-    ; label : string (** Human-readable description (used in log output). *)
+    ; label : string
+      (** Human-readable description (used in log output), at most
+          {!Dialect.max_label_length} characters. *)
     ; up : Sql.t (** SQL to apply this step. *)
     ; check_fk : bool
       (** When [false] veins temporarily disables FK checks before
@@ -341,6 +343,10 @@ module Refusal : sig
     | Missing_dialect of (Namespace.t * string list) list
     (** Pending steps without SQL for the dialect (their labels), by
         migration. *)
+    | Too_long of string
+    (** A pending step's label ({!Dialect.max_label_length}) or its
+        migration's namespace ({!Dialect.max_namespace_length}) doesn't fit
+        the state table, so the step couldn't be recorded: shorten it. *)
     | Uninitialized
     (** No state table, but other tables: import the previous engine's
         state first ({!Import}, which creates the state table, also when

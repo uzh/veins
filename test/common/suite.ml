@@ -1159,6 +1159,59 @@ module Make (D : Dialect) = struct
     Lwt.return_unit
   ;;
 
+  (* Another database's outage, met while a connection of [root] is held:
+     [root]'s pool stays, however the error comes out of the callback. *)
+  let test_other_database_outage_keeps_the_pool () =
+    let%lwt socket, port = Net.listen () in
+    let%lwt () = Net.close_quietly socket in
+    let gone = Label.create "veins_other_outage" in
+    let gone_url = Uri.with_port (Uri.with_host (Uri.of_string url) (Some "127.0.0.1")) in
+    let gone_url = Uri.to_string (gone_url (Some port)) in
+    let gone_ctx () = Db.label_ctx ~role:owner gone in
+    let use_gone () = Db.Pool.use gone (fun _ -> Lwt_result.return ()) in
+    let keeps name run =
+      (* a fresh pool for [gone], or its backoff would answer *)
+      Db.Pool.reset (Database.create gone (Url.create gone_url));
+      let%lwt before = Db.Pool.fetch root in
+      let%lwt () =
+        expect_exn name run (fun exn ->
+          Alcotest.(check bool)
+            (name ^ ": a connection error")
+            true
+            (Db.is_connection_error exn))
+      in
+      let%lwt after = Db.Pool.fetch root in
+      Lwt.return (Alcotest.(check bool) (name ^ ": pool kept") true (before == after))
+    in
+    Lwt.finalize
+      (fun () ->
+         let%lwt () =
+           keeps "a statement's exception" (fun () ->
+             Db.connection_ctx ~role:owner root (fun ctx ->
+               let%lwt (_ : int) = Db.find ctx ping () in
+               Db.find (gone_ctx ()) ping ()))
+         in
+         let%lwt () =
+           keeps "in a transaction" (fun () ->
+             Db.transaction_ctx ~role:owner root (fun (_ : _ Ctx.t) ->
+               Db.find (gone_ctx ()) ping ()))
+         in
+         let%lwt () =
+           keeps "or_fail" (fun () ->
+             Db.connection_ctx ~role:owner root (fun (_ : _ Ctx.t) ->
+               Lwt.bind (use_gone ()) Caqti_lwt.or_fail))
+         in
+         let%lwt () =
+           keeps "a returned error" (fun () ->
+             Db.query ~needs:Need.none (root_ctx ()) (fun _ -> use_gone ()))
+         in
+         let%lwt one = Db.find (root_ctx ()) ping () in
+         Lwt.return (Alcotest.(check int) "usable afterwards" 1 one))
+      (fun () ->
+         Db.Pool.drop gone;
+         Lwt.return_unit)
+  ;;
+
   (* {1 Roles} *)
 
   let as_role role = Db.label_ctx ~role roles_label
@@ -1862,6 +1915,71 @@ module Make (D : Dialect) = struct
       cleanup tables
     ;;
 
+    (* The error quotes the step's SQL, here more than MariaDB's TEXT holds:
+       the failed row is written all the same, and blocks the next run. *)
+    let test_failure_with_long_sql () =
+      let namespace = unique "long_sql" in
+      let module M = Single_set (struct
+          let policy = `Fail
+        end)
+      in
+      let sql =
+        Format.asprintf
+          "INSERT INTO veins_t_long_missing (a) VALUES ('%s')"
+          (CCString.repeat "\u{00e9}" 40_000)
+      in
+      M.register [ migration namespace "2024-01-01T00:00:00Z" [ "fill", sql ] ];
+      let%lwt () = fresh [] in
+      let%lwt (_ : string) = fails "missing table" (M.migrate root) in
+      let%lwt rows = rows namespace in
+      (match rows with
+       | [ ((_, _, "failed"), (Some error, 1)) ] ->
+         contains "keeps the cause" ~sub:"veins_t_long_missing" error
+       | _ -> Alcotest.failf "one failed row, got %d" (CCList.length rows));
+      let%lwt msg = fails "blocked" (M.migrate root) in
+      contains "blocked by the failed step" ~sub:"repaired by hand" msg;
+      cleanup []
+    ;;
+
+    (* A label the state table can't hold is refused before the step runs:
+       MariaDB would commit its DDL and then fail to record it. *)
+    let test_too_long_label () =
+      let namespace = unique "long_label" in
+      let module M = Single_set (struct
+          let policy = `Fail
+        end)
+      in
+      M.register
+        [ migration
+            namespace
+            "2024-01-01T00:00:00Z"
+            [ CCString.make 257 'l', "CREATE TABLE veins_t_long_label (id INTEGER)" ]
+        ];
+      let tables = [ "veins_t_long_label" ] in
+      let%lwt () = fresh tables in
+      let%lwt msg = fails "too long" (M.migrate root) in
+      contains "names the limit" ~sub:"at most 256" msg;
+      let%lwt exists = table_exists "veins_t_long_label" in
+      Alcotest.(check bool) "the step didn't run" false exists;
+      let longest = unique "longest_label" in
+      let module Longest = Single_set (struct
+          let policy = `Fail
+        end)
+      in
+      Longest.register
+        [ migration
+            longest
+            "2024-01-01T00:00:00Z"
+            [ ( CCString.repeat "\u{00e9}" 256
+              , "CREATE TABLE veins_t_long_label (id INTEGER)" )
+            ]
+        ];
+      let%lwt () = ok "the longest label" (Longest.migrate root) in
+      let%lwt statuses = status_of longest in
+      Alcotest.(check (list string)) "applied" [ "applied" ] statuses;
+      cleanup tables
+    ;;
+
     (* A database refusing the step's statement for lack of rights: the
        failure is recorded like any other. Needs the per-role users. *)
     let test_missing_rights () =
@@ -2504,6 +2622,10 @@ module Make (D : Dialect) = struct
         ; case "on_failure" `Quick test_on_failure
         ; case "Pool.use" `Quick test_use
         ; case "Pool.use callback exceptions" `Quick test_use_callback_exceptions
+        ; case
+            "another database's outage keeps the pool"
+            `Quick
+            test_other_database_outage_keeps_the_pool
         ] )
     ; ( "roles"
       , [ case "roles run their statements" `Quick test_roles_run_their_statements
@@ -2520,6 +2642,11 @@ module Make (D : Dialect) = struct
         ; case "steps without SQL for the dialect" `Quick test_migration_dialects
         ; case "state table layout and upgrade" `Quick App_tests.test_state_table
         ; case "failure and repair by hand" `Quick App_tests.test_failure_and_repair
+        ; case
+            "failure with SQL larger than the error column"
+            `Quick
+            App_tests.test_failure_with_long_sql
+        ; case "too long label" `Quick App_tests.test_too_long_label
         ; case "missing rights fail the step" `Quick App_tests.test_missing_rights
         ; case
             "a failed step leaves nothing (PostgreSQL)"

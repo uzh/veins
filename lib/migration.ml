@@ -368,6 +368,64 @@ let unsupported_message kind unsupported =
     (CCString.concat ", " (CCList.map describe unsupported))
 ;;
 
+(* Characters of a UTF-8 text, as VARCHAR counts them. *)
+let is_continuation c = Char.code c land 0xC0 = 0x80
+let characters = CCString.fold (fun n c -> if is_continuation c then n else n + 1) 0
+
+(* What the state table can't hold of the pending steps. MariaDB would commit
+   such a step's DDL and then fail to record it. *)
+let too_long_message with_row (migrations : t list) =
+  let too_long what value limit =
+    let length = characters value in
+    if length > limit
+    then
+      Some (Format.asprintf "%s '%s' (%d characters, at most %d)" what value length limit)
+    else None
+  in
+  let of_migration (mig : t) =
+    let pending =
+      CCList.filter
+        (fun { Resolved.id; _ } -> not (is_in with_row id))
+        (resolve_steps mig)
+    in
+    let namespace = Namespace.value mig.namespace in
+    if CCList.is_empty pending
+    then []
+    else
+      CCList.cons_maybe
+        (too_long "namespace" namespace Dialect.max_namespace_length)
+        (CCList.filter_map
+           (fun { Resolved.label; _ } ->
+              too_long
+                (Format.asprintf "migration '%s': step label" namespace)
+                label
+                Dialect.max_label_length)
+           pending)
+  in
+  match CCList.flat_map of_migration migrations with
+  | [] -> None
+  | messages ->
+    Some
+      (Format.asprintf
+         "Too long for the migration state table: %s; nothing was applied"
+         (CCString.concat ", " messages))
+;;
+
+(* MariaDB's TEXT holds 65535 bytes, and the error quotes the step's SQL: cut
+   the end, between characters, as a row that can't be written wouldn't block
+   the next run. *)
+let max_error_bytes = 60_000
+
+let truncate_error error =
+  if CCString.length error <= max_error_bytes
+  then error
+  else (
+    let rec boundary n =
+      if n > 0 && is_continuation (CCString.get error n) then boundary (n - 1) else n
+    in
+    CCString.take (boundary max_error_bytes) error ^ " [truncated]")
+;;
+
 let failed_message ?dialect failed =
   Format.asprintf
     "@[<v>A step failed and blocks the migrations until it is repaired by hand:@,%a@]"
@@ -529,7 +587,8 @@ module Make_internal (Db : Pools_sig.Sig) = struct
     Db.exec
       ctx
       request
-      ((Id.value id, Namespace.value namespace, label, status), (last_error, run_at, n, n))
+      ( (Id.value id, Namespace.value namespace, label, status)
+      , (CCOption.map truncate_error last_error, run_at, n, n) )
   ;;
 
   let other_tables ctx =
@@ -895,12 +954,13 @@ module Refusal = struct
   type t =
     | Duplicates of string
     | Missing_dialect of (Namespace.t * string list) list
+    | Too_long of string
     | Uninitialized
     | Failed of row list
     | Out_of_order of out_of_order list
 
   let pp ~dialect f = function
-    | Duplicates msg -> Format.pp_print_string f msg
+    | Duplicates msg | Too_long msg -> Format.pp_print_string f msg
     | Missing_dialect missing ->
       Format.pp_print_string f (unsupported_message dialect missing)
     | Uninitialized ->
@@ -930,7 +990,7 @@ module Refusal = struct
   let show ~dialect = Format.asprintf "%a" (pp ~dialect)
 
   let summary = function
-    | Duplicates msg -> msg
+    | Duplicates msg | Too_long msg -> msg
     | Missing_dialect missing ->
       Format.asprintf
         "pending steps without SQL for the dialect: %a"
@@ -1031,6 +1091,7 @@ module Dry_run = struct
     in
     let orphaned = CCList.filter (fun (r : row) -> not (is_in ids r.uuid)) rows in
     let missing = unsupported dialect with_row ordered in
+    let too_long = too_long_message with_row ordered in
     let newest_applied =
       CCList.fold_left
         (fun newest mig ->
@@ -1078,13 +1139,17 @@ module Dry_run = struct
       }
     in
     let refusal =
-      match duplicated, missing, report.Report.uninitialized, failed, refused with
-      | Some msg, _, _, _, _ -> Some (Refusal.Duplicates msg)
-      | None, (_ :: _ as missing), _, _, _ -> Some (Refusal.Missing_dialect missing)
-      | None, [], true, _, _ -> Some Refusal.Uninitialized
-      | None, [], false, (_ :: _ as failed), _ -> Some (Refusal.Failed failed)
-      | None, [], false, [], (_ :: _ as refused) -> Some (Refusal.Out_of_order refused)
-      | None, [], false, [], [] -> None
+      match
+        duplicated, missing, too_long, report.Report.uninitialized, failed, refused
+      with
+      | Some msg, _, _, _, _, _ -> Some (Refusal.Duplicates msg)
+      | None, (_ :: _ as missing), _, _, _, _ -> Some (Refusal.Missing_dialect missing)
+      | None, [], Some msg, _, _, _ -> Some (Refusal.Too_long msg)
+      | None, [], None, true, _, _ -> Some Refusal.Uninitialized
+      | None, [], None, false, (_ :: _ as failed), _ -> Some (Refusal.Failed failed)
+      | None, [], None, false, [], (_ :: _ as refused) ->
+        Some (Refusal.Out_of_order refused)
+      | None, [], None, false, [], [] -> None
     in
     { report; allowed; refusal }, ordered
   ;;

@@ -395,7 +395,7 @@ in doubt, move its `written_at`.
 A database's `Status.t` is what `migrate` would do with it: `Ready` (nothing to run), `Pending` (`migrate` runs the
 pending steps) or `Blocked (refusal, report)` (`migrate` refuses, a person has to act first; the `Refusal.t` is the
 reason: a failed step, an uninitialized database, steps without SQL for the dialect, out-of-order migrations of a
-`` `Fail `` set, a namespace twice).
+`` `Fail `` set, a namespace twice, a step label over 256 or a namespace over 128 characters).
 
 `ensure_clean labels` reads every label's status and, unless each is `Ready`, logs what `migrate` would do and
 raises `Error.Exn (Migration_not_clean _)`, so the application doesn't start. Rows outside the set (orphaned) and

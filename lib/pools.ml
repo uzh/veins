@@ -236,7 +236,7 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
               ; login = Entity.Login.name login
               ; role
               ; needs
-              ; message = Caqti.Error.show error
+              ; message = Error.show_caqti error
               })
        else Error.Failed (Error.failure ?role ~login label error))
   ;;
@@ -291,7 +291,7 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
     | Error error when entry.required -> raise (failed entry error)
     | Error error ->
       Log.warn (fun m ->
-        m ~tags:(tags_of_key entry.key) "Failed to connect: %a" Caqti.Error.pp error);
+        m ~tags:(tags_of_key entry.key) "Failed to connect: %a" Error.pp_caqti error);
       failing entry error
     | Ok pool -> { entry with connection = Open pool }
   ;;
@@ -332,7 +332,7 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
           (Key.show key)
           (CCOption.map_or
              ~default:""
-             (Format.asprintf " with error: %a" Caqti.Error.pp)
+             (Format.asprintf " with error: %a" Error.pp_caqti)
              error));
       Pools_tbl.replace
         pools
@@ -363,10 +363,25 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
     | Some _ | None -> ()
   ;;
 
-  (* Only a broken connection invalidates the pool; a constraint violation or
-     a syntax error leaves it alone. *)
+  (* A callback may run statements on other databases while it holds a
+     connection of this pool: whether [error] is one of theirs, by the URL it
+     names. One without a URL (made by the application) counts as the
+     pool's. *)
+  let is_foreign key error =
+    let uri = Caqti.Error.uri error in
+    match Pools_tbl.find_opt pools key with
+    | None -> false
+    | Some { url; _ } ->
+      not (Uri.equal uri Uri.empty || Uri.equal uri (Entity.Url.to_connect_uri url))
+  ;;
+
+  (* Only a broken connection of its own invalidates the pool; a constraint
+     violation or a syntax error leaves it alone, and another database's
+     outage says nothing about it. *)
   let record key pool = function
     | Ok (_ : _) -> mark_healthy key pool
+    | Error error when Config.Driver.is_connection_error error && is_foreign key error ->
+      release_probe key pool
     | Error error when Config.Driver.is_connection_error error ->
       disconnect_entry ~error ~pool key;
       log_pools ()
@@ -599,7 +614,7 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
       | key ->
         let rec connect entry =
           match entry.connection with
-          | Fail error -> Error (Error.Connection_failed (Caqti.Error.show error))
+          | Fail error -> Error (Error.Connection_failed (Error.show_caqti error))
           | Open _ -> Ok ()
           | Close ->
             let entry =
@@ -628,7 +643,7 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
         (function
           | Error.Exn error -> Lwt_result.fail error
           | Error.Failed { Error.error; _ } ->
-            Lwt_result.fail (Error.Connection_failed (Caqti.Error.show error))
+            Lwt_result.fail (Error.Connection_failed (Error.show_caqti error))
           | exn -> Lwt.reraise exn)
     ;;
 
@@ -923,7 +938,7 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
         | Error error ->
           Lwt.return
             (Log.warn (fun m ->
-               m ~tags:(Ctx.tags ctx) "Rollback failed: %a" Caqti.Error.pp error))
+               m ~tags:(Ctx.tags ctx) "Rollback failed: %a" Error.pp_caqti error))
       in
       Lwt.reraise exn
     in

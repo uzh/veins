@@ -7,6 +7,29 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 ### Fixed
 
 - The typing tests failed on OCaml 5.2, whose type errors quote the variant tag (`"`Write"`).
+- A connection error of another database, met in a callback that holds a connection (`connection_ctx`,
+  `transaction_ctx`, `query`, `Pool.use`), no longer drops the held connection's pool: one database's outage made a
+  healthy one fail too, with the other's error.
+- Migrations: a failed step is recorded, and blocks the next run, also when its error is larger than MariaDB's `TEXT`
+  (a step with much SQL); `last_error` is cut at 60000 bytes.
+- 💥 Migrations: `migrate` refuses pending steps whose label (256 characters) or namespace (128) is too long for the
+  state table, with the new `Refusal.Too_long`. MariaDB committed such a step's DDL without recording it, and ran it
+  again the next time.
+- A password given as a `password` or `sslpassword` query parameter of the URL no longer shows in veins' errors and
+  logs, nor in `Printexc.to_string` of `Error.Failed` and `Caqti.Error.Exn`.
+- CI installs veins' dependencies anew every week instead of keeping them until the opam file changes, so its
+  package scan sees fixed releases (asn1-combinators 0.4.0 for
+  [OSEC-2026-32](https://osv.dev/vulnerability/OSEC-2026-32), which veins only gets through Caqti's x509).
+
+### Added
+
+- `Error.show_caqti` / `pp_caqti`: a Caqti error without any password of its URL, for the ones an application prints
+  itself.
+- `Dialect.max_label_length`, `Dialect.max_namespace_length`.
+
+### Changed
+
+- The code is formatted with ocamlformat 0.30.0.
 
 ## [0.3.1] - 2026-11-23
 

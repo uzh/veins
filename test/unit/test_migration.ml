@@ -255,6 +255,7 @@ let refusal_name (t : Migration.Dry_run.t) =
   | None -> "none"
   | Some (Migration.Refusal.Duplicates _) -> "duplicates"
   | Some (Migration.Refusal.Missing_dialect _) -> "missing dialect"
+  | Some (Migration.Refusal.Too_long _) -> "too long"
   | Some Migration.Refusal.Uninitialized -> "uninitialized"
   | Some (Migration.Refusal.Failed _) -> "failed"
   | Some (Migration.Refusal.Out_of_order _) -> "out of order"
@@ -331,6 +332,29 @@ let test_dry_run_refusals () =
        [ a; d; b; c ]);
   let appended = dry_run [ row a 0; row c 0 ] [ a; c ] in
   check "a step appended to an older migration" "out of order" appended
+;;
+
+let test_dry_run_too_long () =
+  let check name expected t = Alcotest.(check string) name expected (refusal_name t) in
+  let labelled label =
+    Migration.(
+      create (Namespace.create "m") ~written_at:(at "2024-01-01T00:00:00Z")
+      |> add_step (Step.create ~label (Sql.any "SELECT 1")))
+  in
+  let namespaced length = mig (CCString.make length 'n') "2024-01-01T00:00:00Z" in
+  check "label of 256" "none" (dry_run [] [ labelled (CCString.make 256 'l') ]);
+  check "label of 257" "too long" (dry_run [] [ labelled (CCString.make 257 'l') ]);
+  check
+    "characters count, not bytes"
+    "none"
+    (dry_run [] [ labelled (CCString.repeat "\u{00e9}" 256) ]);
+  check "namespace of 128" "none" (dry_run [] [ namespaced 128 ]);
+  check "namespace of 129" "too long" (dry_run [] [ namespaced 129 ]);
+  let applied = labelled (CCString.make 257 'l') in
+  check
+    "a step with a row isn't written again"
+    "none"
+    (dry_run [ row applied 0 ] [ applied ])
 ;;
 
 let test_dry_run_rows () =
@@ -525,6 +549,7 @@ let () =
         ] )
     ; ( "dry run"
       , [ Alcotest.test_case "refusals" `Quick test_dry_run_refusals
+        ; Alcotest.test_case "too long names" `Quick test_dry_run_too_long
         ; Alcotest.test_case "rows and pending" `Quick test_dry_run_rows
         ; Alcotest.test_case "printing" `Quick test_pp
         ] )

@@ -93,7 +93,8 @@ libraries' `Pools.Make_with_options` / `Plain.Make_with_options` take `database`
 `Pool.ping` passes `~quiet:true`. Raise new statement errors through `fail`. `is_connection_error` (`Pools_sig.Sig`, and `failure.connection_error`)
 answers for what a statement raised with the driver's `is_connection_error` that drops pools: keep the two in step.
 
-A connection error drops only the pool it happened on (`settle` / `disconnect_entry ~pool`), then the pool backs
+A connection error drops only the pool it happened on (`settle` / `disconnect_entry ~pool`; `is_foreign` tells
+another database's error, met in a callback, by its URL), then the pool backs
 off: `fetch_key` fails fast until `retry_at`, then hands the new pool to one statement (`probe`) until that
 settled. Every path that takes a pool from `fetch_key` must go through `settle` (or, returning results like
 `Pool.use`, `record` / `record_exn`), or the probe is never released.
@@ -169,6 +170,9 @@ such a request. `Driver.Sig` is the only per-driver part: reading the driver's e
 `Veins_postgresql.Driver`, `Driver.Generic`).
 
 ### Error handling
+
+Print Caqti errors with `Error.show_caqti` / `pp_caqti`, never `Caqti.Error.show` / `pp`, which show a password given
+in the URL's query.
 
 Query helpers raise (not `result` returns): `Error.Failed` for what the database or driver reported (label, login,
 role, untouched Caqti error; match with `Error.cause_of_exn`), `Error.Exn` for errors veins detects itself (unknown

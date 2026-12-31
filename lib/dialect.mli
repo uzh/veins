@@ -122,6 +122,12 @@ val uuid_value_fragment : kind -> string -> string
     [failed]; a MariaDB [ENUM], a PostgreSQL [VARCHAR] with a [CHECK]),
     [last_error], [run_at], [created_at] and [updated_at]. *)
 
+(** What the state table holds of a step's namespace and label, in characters.
+    [migrate] refuses a pending step with a longer one. *)
+val max_namespace_length : int
+
+val max_label_length : int
+
 (** Creates the table in its current layout, if there is none. *)
 val create_migration_table : kind -> table:string -> string
 

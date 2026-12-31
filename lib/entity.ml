@@ -82,6 +82,23 @@ module Url = struct
 
   let secret_params = [ "password"; "sslpassword" ]
 
+  let is_secret (name, _) =
+    CCList.mem ~eq:CCString.equal (CCString.lowercase_ascii name) secret_params
+  ;;
+
+  let mask_query uri =
+    let query = Uri.query uri in
+    if CCList.exists is_secret query
+    then
+      Uri.with_query
+        uri
+        (CCList.map
+           (fun ((name, _) as param) ->
+              if is_secret param then name, [ "***" ] else param)
+           query)
+    else uri
+  ;;
+
   let redact s =
     let u = Uri.of_string s in
     let with_password =
@@ -89,20 +106,9 @@ module Url = struct
       | None | Some "" -> None
       | Some _ -> Some (Uri.with_password u (Some "***"))
     in
-    let query = Uri.query u in
-    let is_secret (name, _) =
-      CCList.mem ~eq:CCString.equal (CCString.lowercase_ascii name) secret_params
-    in
-    if CCOption.is_none with_password && not (CCList.exists is_secret query)
+    if CCOption.is_none with_password && not (CCList.exists is_secret (Uri.query u))
     then s
-    else
-      Uri.with_query
-        (CCOption.value ~default:u with_password)
-        (CCList.map
-           (fun ((name, _) as param) ->
-              if is_secret param then name, [ "***" ] else param)
-           query)
-      |> Uri.to_string
+    else CCOption.value ~default:u with_password |> mask_query |> Uri.to_string
   ;;
 
   let equal = CCString.equal
