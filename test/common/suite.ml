@@ -1194,6 +1194,77 @@ module Make (D : Dialect) = struct
          Net.Proxy.stop proxy)
   ;;
 
+  (* A callback that waited in vain for a second connection of its own
+     database: the pool is busy, not broken. The error's URL has no password,
+     so only without one in the pool's URL it is the pool's own; libpq takes
+     it from the environment instead. *)
+  let test_exhausted_pool_stays () =
+    let%lwt kind =
+      Db.query ~needs:Need.none (root_ctx ()) (fun (module C : Caqti_lwt.CONNECTION) ->
+        Lwt_result.return (Dialect.kind C.dialect))
+    in
+    let url =
+      let uri = Uri.of_string url in
+      match kind, Uri.password uri with
+      | Dialect.Postgresql, Some password ->
+        Unix.putenv "PGPASSWORD" password;
+        Uri.add_query_param' (Uri.with_password uri None) ("connect_timeout", "5")
+        |> Uri.to_string
+      | (Dialect.Postgresql | Dialect.Mariadb), _ -> url
+    in
+    let label = Label.create "veins_exhausted" in
+    let module Small =
+      Pools.Make_with_options
+        (struct
+          include Db.Config
+
+          let database_pool_size = 1
+        end)
+        (struct
+          let options = Pool_options.{ default with acquire_timeout = Some 0.2 }
+        end)
+    in
+    Small.Pool.add (Database.create label (Url.create url));
+    let ctx = Small.label_ctx ~role:owner label in
+    let nested _ = Small.Pool.use label (fun _ -> Lwt_result.return ()) in
+    let kept name run =
+      let%lwt (_ : int) = Small.find ctx ping () in
+      let%lwt before = Small.Pool.fetch label in
+      let%lwt () = run () in
+      let%lwt after = Small.Pool.fetch label in
+      Lwt.return (Alcotest.(check bool) (name ^ ": pool kept") true (before == after))
+    in
+    Lwt.finalize
+      (fun () ->
+         let%lwt () =
+           kept "a returned error" (fun () ->
+             match%lwt Small.Pool.use label nested with
+             | Ok () -> Alcotest.fail "expected an acquire timeout"
+             | Error error ->
+               Lwt.return
+                 (Alcotest.(check bool)
+                    "no connection error"
+                    false
+                    (Small.is_connection_error (Caqti.Error.Exn error))))
+         in
+         kept "a raised error" (fun () ->
+           expect_exn
+             "or_fail"
+             (fun () ->
+                Small.connection_ctx ~role:owner label (fun (_ : _ Ctx.t) ->
+                  Lwt.bind (nested ()) Caqti_lwt.or_fail))
+             (fun exn ->
+                Alcotest.(check bool)
+                  "raised: no connection error"
+                  false
+                  (Small.is_connection_error exn))))
+      (fun () ->
+         Small.Pool.drop label;
+         Lwt.return_unit)
+  ;;
+
+  (* [Pool.use] returns Caqti's results; a
+     statement error leaves the pool alone, exceptions pass through. *)
   let test_use () =
     let select_one (module C : Caqti_lwt.CONNECTION) = C.find (Request.caqti ping) () in
     let%lwt one = Db.Pool.use root select_one in
@@ -2725,6 +2796,7 @@ module Make (D : Dialect) = struct
         ; case "Pool.use" `Quick test_use
         ; case "Pool.use callback exceptions" `Quick test_use_callback_exceptions
         ; case "connection lost while waiting" `Quick test_lost_while_waiting
+        ; case "an exhausted pool stays" `Quick test_exhausted_pool_stays
         ; case
             "another database's outage keeps the pool"
             `Quick

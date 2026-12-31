@@ -8,6 +8,23 @@ let src = Logs.Src.create "veins.pools"
 
 module Log = (val Logs.src_log src : Logs.LOG)
 
+(* Veins' own error of a pool that has no free connection, as Caqti's: a
+   message of its own, as it is a [`Connect_failed] but no lost connection. *)
+type Caqti.Error.msg += Not_acquired of string
+
+let () =
+  Caqti.Error.define_msg
+    ~pp:(fun fmt -> function[@warning "-4"]
+       | Not_acquired message -> Caqti.Error.pp_msg fmt (Caqti.Error.Msg message)
+       | msg -> Caqti.Error.pp_msg fmt msg)
+    [%extension_constructor Not_acquired]
+;;
+
+let is_not_acquired : Caqti.Error.t -> bool = function[@warning "-4"]
+  | `Connect_failed { Caqti.Error.msg = Not_acquired (_ : string); _ } -> true
+  | _ -> false
+;;
+
 module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.OptionsSig) :
   Pools_sig.Sig with module Config = Config = struct
   module Config = Config
@@ -151,9 +168,12 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
         label, None)
   ;;
 
+  let lost_connection error =
+    Config.Driver.is_connection_error error && not (is_not_acquired error)
+  ;;
+
   let is_connection_error = function[@warning "-4"]
-    | Error.Failed { Error.error; _ } | Caqti.Error.Exn error ->
-      Config.Driver.is_connection_error error
+    | Error.Failed { Error.error; _ } | Caqti.Error.Exn error -> lost_connection error
     | Error.Exn (Error.Connection_failed _) -> true
     | _ -> false
   ;;
@@ -386,12 +406,13 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
 
   (* Only a broken connection of its own invalidates the pool; a constraint
      violation or a syntax error leaves it alone, and another database's
-     outage says nothing about it. *)
+     outage says nothing about it, nor does waiting in vain for a free one. *)
   let record key pool = function
     | Ok (_ : _) -> mark_healthy key pool
-    | Error error when Config.Driver.is_connection_error error && is_foreign key error ->
+    | Error error when is_not_acquired error -> release_probe key pool
+    | Error error when lost_connection error && is_foreign key error ->
       release_probe key pool
-    | Error error when Config.Driver.is_connection_error error ->
+    | Error error when lost_connection error ->
       disconnect_entry ~error ~pool key;
       log_pools ()
     | Error (_ : Caqti.Error.t) -> mark_healthy key pool
@@ -400,8 +421,8 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
   (* What [f] raised, on its way out: a lost connection drops the pool too,
      reported by veins or by Caqti ([Caqti_lwt.or_fail]). *)
   let record_exn key pool = function
-    | (Error.Failed { Error.error; _ } | Caqti.Error.Exn error)
-      when Config.Driver.is_connection_error error -> record key pool (Error error)
+    | (Error.Failed { Error.error; _ } | Caqti.Error.Exn error) when lost_connection error
+      -> record key pool (Error error)
     | (_ : exn) -> release_probe key pool
   ;;
 
@@ -732,14 +753,14 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
     (* Veins' own connection errors (an exhausted pool) as Caqti's. The URI
        only names the database: [Url.show] masks the password, also one in
        the query, which Caqti's printer would show. *)
-    let connect_failed key message =
+    let connect_failed key msg =
       let uri =
         CCOption.map_or
           ~default:Uri.empty
           (fun entry -> Uri.of_string (Entity.Url.show entry.url))
           (Pools_tbl.find_opt pools key)
       in
-      Caqti.Error.connect_failed ~uri (Caqti.Error.Msg message)
+      Caqti.Error.connect_failed ~uri msg
     ;;
 
     (* What [fetch_key] and [use_pool] raise for a pool that can't give a
@@ -747,8 +768,10 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
     let no_connection key ~fetching exn =
       match[@warning "-4"] exn with
       | Error.Failed { Error.error; _ } when fetching -> Some error
-      | Error.Exn (Error.Connection_failed message | Error.Acquire_timeout message) ->
-        Some (connect_failed key message)
+      | Error.Exn (Error.Connection_failed message) ->
+        Some (connect_failed key (Caqti.Error.Msg message))
+      | Error.Exn (Error.Acquire_timeout message) ->
+        Some (connect_failed key (Not_acquired message))
       | _ -> None
     ;;
 

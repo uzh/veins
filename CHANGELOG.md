@@ -19,6 +19,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
   wasn't recognised by `is_connection_error`, not reported to `on_failure`, and didn't drop the pool. It is an
   `Error.Failed` (an `Error` from `Pool.use` and in callbacks) like any lost connection now, also when it is lost
   while connecting.
+- `Pool.use` within a callback of the same database: an acquire timeout the callback returned or raised as Caqti's
+  error no longer drops the pool, which was only busy, and `is_connection_error` is false for it.
 - A password given as a `password` or `sslpassword` query parameter of the URL no longer shows in veins' errors and
   logs, nor in `Printexc.to_string` of `Error.Failed` and `Caqti.Error.Exn`.
 - CI installs veins' dependencies anew every week instead of keeping them until the opam file changes, so its
