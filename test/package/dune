@@ -1,0 +1,17 @@
+; An application using the installed veins, see check.sh. One executable per
+; library, so that each links with only what its library brings along.
+
+(executable
+ (name core)
+ (modules core)
+ (libraries veins package_test_migrations))
+
+(executable
+ (name mariadb)
+ (modules mariadb)
+ (libraries veins veins.mariadb caqti caqti-lwt lwt lwt.unix))
+
+(executable
+ (name postgresql)
+ (modules postgresql)
+ (libraries veins veins.postgresql caqti caqti-lwt lwt lwt.unix))

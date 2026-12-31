@@ -1,0 +1,4 @@
+; An application of its own, built against the installed package by
+; scripts/test-package.sh.
+
+(data_only_dirs package)

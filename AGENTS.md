@@ -16,12 +16,15 @@ make lint-opam      # opam lint *.opam
 make watch          # dune build @all --watch
 make deps           # opam install . --deps-only --with-test
 make release-check  # dune-release check (lint, build + tests of the package, CHANGELOG)
+make test-package   # what opam-repository's CI does with the committed package (MODE=…, OCAML=…)
 make opam-release   # on the release tag: dune-release distrib, publish, opam pkg, opam submit
 ```
 
 Integration tests require live MariaDB and PostgreSQL containers. All suites are `tests` stanzas, so `dune test` runs them.
 A suite whose `MARIADB_URL` / `POSTGRES_URL` is unset is skipped (`Suite.require_url`), so the package's tests pass
 without a database (opam-repository's CI, dune-release); the devcontainer sets the URLs.
+`scripts/test-package.sh` rehearses opam-repository's CI: HEAD as an archive in an opam repository, installed with its
+tests, with the oldest dependencies, or driver by driver; CI's `package` job runs it in the `ocaml/opam` images.
 Run a single suite with `dune build @test/unit/runtest` (or `test/mariadb`, `test/postgresql`).
 Inside the devcontainer, use the `.devcontainer/Makefile` which pre-sets the correct URLs:
 
@@ -53,6 +56,7 @@ make test
 | `test/common/` | Helpers shared by the integration suites (`veins_test_common`) |
 | `test/mariadb/`, `test/postgresql/` | Integration suites per dialect (`test/common/suite.ml`), each links only its driver |
 | `test/offline/` | Resilience and role checks against a fake server (MariaDB driver, no database) |
+| `test/package/` | An application of its own using the installed package (`check.sh`, run by `scripts/test-package.sh`; not part of `dune test`) |
 | `doc/index.mld` | Package landing page of the odoc docs (https://uzh.github.io/veins/) |
 | `dune-project` | Source of truth for the package and its dependencies (drivers are `depopts`) |
 

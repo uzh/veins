@@ -669,6 +669,15 @@ CI, `dune-release`).
 release. dune-release reads the version from the first heading of `CHANGELOG.md`, so a release's heading stays
 `## [X.Y.Z] - date` with its link as a reference at the bottom.
 
+CI's `opam package` jobs test the package like opam-repository's CI will: installed by opam from an archive, without a
+database, on Debian with OCaml 5.5, and with OCaml 5.2 and 5.0 and the oldest dependencies `veins.opam` allows; then
+an application of its own (`test/package`) uses it. A release waits for them. opam-repository's CI covers more OCaml
+versions, distributions and architectures.
+
+`make test-package` runs the same locally on the committed state, for any OCaml version, e.g.
+`make test-package MODE=lower-bounds OCAML=5.2.1`, or `MODE=drivers`, which installs veins without a driver and then
+adds one after the other. It compiles that OCaml first and leaves its files in a temporary directory.
+
 Once per machine: `opam install dune-release`, then `dune-release config` with your GitHub user and your fork of
 opam-repository (`dune-release opam submit` pushes the package's branch there), and a GitHub token with `repo`
 scope in `~/.config/dune/github.token`.

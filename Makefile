@@ -1,4 +1,4 @@
-.PHONY: all build test clean fmt fmt-check doc lint-opam watch help version version-patch version-minor version-major release-check opam-release
+.PHONY: all build test clean fmt fmt-check doc lint-opam watch help version version-patch version-minor version-major release-check test-package opam-release
 
 OPAM_EXEC := opam exec --
 
@@ -59,6 +59,13 @@ version-major:
 ## Check what dune-release checks before a release: lint, build and tests of the package, the CHANGELOG
 release-check:
 	$(OPAM_EXEC) dune-release check
+
+## Test the committed package as opam-repository's CI does: installed by opam, without a database. Compiles OCaml in
+## an opam root of its own: make test-package [MODE=with-test|lower-bounds|drivers] [OCAML=X.Y.Z]
+test-package: MODE ?= with-test
+test-package: OCAML ?= 5.5.2
+test-package:
+	./scripts/test-package.sh $(MODE) $(OCAML)
 
 ## Publish the tagged HEAD on opam, once CI created its GitHub release: builds the archive, uploads it to the
 ## release and opens the pull request on opam-repository (the docs are published by CI, not by dune-release);
