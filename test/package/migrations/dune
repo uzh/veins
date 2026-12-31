@@ -1,0 +1,6 @@
+; check.sh writes a migration here with the installed veins-gen.
+
+(library
+ (name package_test_migrations)
+ (library_flags (-linkall))
+ (libraries veins))

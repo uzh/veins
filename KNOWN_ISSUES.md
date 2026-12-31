@@ -8,7 +8,8 @@ production, anything counted in round trips grows with the real network latency.
 
 ## Filed upstream
 
-Until a fixed Caqti release is out, veins keeps these workarounds:
+Until a fixed Caqti release is out, veins keeps these workarounds (#147 is fixed on Caqti's main branch since
+2026-12-10, but not released; checked on 2026-12-30):
 
 | Upstream                                                    | Issue                                                                       | Workaround in veins                                                                                    |
 |-------------------------------------------------------------|-----------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------|
@@ -16,6 +17,14 @@ Until a fixed Caqti release is out, veins keeps these workarounds:
 | [#148](https://github.com/paurkedal/ocaml-caqti/issues/148) | caqti-driver-postgresql: `connect` blocks the event loop (`PQconnectdb`)    | adds `connect_timeout=5` to PostgreSQL URLs that don't set one (see [below](#postgresql-connects-block-the-event-loop)) |
 | [#149](https://github.com/paurkedal/ocaml-caqti/issues/149) | caqti-driver-mariadb: `populate` leaves a transaction open when a row fails | inserts the rows itself on MariaDB, 100 per statement, in a transaction rolled back on error           |
 | [#150](https://github.com/paurkedal/ocaml-caqti/issues/150) | an `Error` from a custom type's encoder escapes as `Row_type.Reject`        | none: callers get the exception; the "custom row type" test accepts it                                 |
+
+Found, not filed yet:
+
+- caqti-driver-postgresql: a connection lost while a statement waits for its answer, or while the session is set up
+  after connecting, is raised as `Postgresql.Error`. `Pg_io.get_next_result` catches the exception with a plain
+  `try`, which no longer covers it once `Unix.poll` had to wait. `Veins.Connection.fixed` and the pools return it as
+  a Caqti error (`Driver.lost_connection`), so it drops the pool and is reported like any lost connection. The
+  statement isn't repeated: the database may have run it.
 
 ## Performance
 

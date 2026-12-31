@@ -20,7 +20,7 @@ env:
   OCAML_VERSION: "5.5.2"
   OPAM_DUNE_LINT: opam-dune-lint.0.6
   OPAM_AUDIT: opam-audit.0.0.2
-  SEMGREP_VERSION: "1.183.0"
+  SEMGREP_VERSION: "1.190.0"
   GITLEAKS_VERSION: "8.30.1"
 
 jobs:
@@ -37,7 +37,7 @@ jobs:
       - name: Compute cache keys
         id: keys
         run: |
-          echo "deps=veins-deps-v1-${{ runner.os }}-${{ runner.arch }}-ocaml-${OCAML_VERSION}-${{ hashFiles('*.opam', '.ocamlformat') }}" >> "$GITHUB_OUTPUT"
+          echo "deps=veins-deps-v1-$(date -u +%G-W%V)-${{ runner.os }}-${{ runner.arch }}-ocaml-${OCAML_VERSION}-${{ hashFiles('*.opam', '.ocamlformat') }}" >> "$GITHUB_OUTPUT"
           echo "tools=veins-tools-v1-${{ runner.os }}-${{ runner.arch }}-ocaml-${OCAML_VERSION}-${OPAM_DUNE_LINT}-${OPAM_AUDIT}" >> "$GITHUB_OUTPUT"
 
       - name: Look up the dependency switch
@@ -273,6 +273,32 @@ jobs:
           POSTGRES_MIGRATOR_URL: postgresql://veins_migrator:migrator@127.0.0.1:5432/development
         run: opam exec -- dune test
 
+  package:
+    name: opam package (${{ matrix.mode }}, ${{ matrix.image }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: debian-13-ocaml-5.5
+            mode: with-test
+          - image: debian-13-ocaml-5.0
+            mode: lower-bounds
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install and use the package as opam-repository's CI does
+        run: |
+          docker run --rm --volume "$PWD:/veins:ro" --workdir /veins "ocaml/opam:${{ matrix.image }}" bash -c '
+            set -e
+            sudo ln -f "$(ls /usr/bin/opam-2.* | sort -V | tail -n 1)" /usr/bin/opam
+            opam init --reinit --no-setup
+            opam repository set-url default https://opam.ocaml.org
+            opam update --depexts
+            opam update
+            ./scripts/test-package.sh ${{ matrix.mode }}'
+
   package-scan:
     name: Package security scan
     needs: setup
@@ -348,7 +374,7 @@ jobs:
 
   release:
     name: Release a new version
-    needs: [formatting, linting, documentation, test, package-scan, sast, secret-detection]
+    needs: [formatting, linting, documentation, test, package, package-scan, sast, secret-detection]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 10

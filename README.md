@@ -138,7 +138,9 @@ Functions that get the Caqti connection itself (`query`, `transaction`) get a `V
 MariaDB its `rollback`, `with_transaction` and `populate` work around caqti-driver-mariadb 3.1 (autocommit left off
 after a rollback; `populate` not rolling back a failing row and committing the transaction it is called in), so
 the whole `Caqti_lwt.CONNECTION` interface is safe to use. Only connections taken from `Pool.fetch`'s Caqti pool
-are the driver's own; pass those through `Veins.Connection.fixed`.
+are the driver's own; pass those through `Veins.Connection.fixed ~driver:(module Veins_postgresql.Driver)` (or
+`Veins_mariadb.Driver`). On PostgreSQL that returns a connection lost while a statement waits for its answer as an
+`Error`, which caqti-driver-postgresql 3.1 raises as `Postgresql.Error`.
 
 `populate` inserts all rows or none, and joins the transaction of a transaction context. Its table and column
 names go into the SQL as they are, like the fragments of `Veins.Dialect`: never build them from user input.
@@ -395,7 +397,7 @@ in doubt, move its `written_at`.
 A database's `Status.t` is what `migrate` would do with it: `Ready` (nothing to run), `Pending` (`migrate` runs the
 pending steps) or `Blocked (refusal, report)` (`migrate` refuses, a person has to act first; the `Refusal.t` is the
 reason: a failed step, an uninitialized database, steps without SQL for the dialect, out-of-order migrations of a
-`` `Fail `` set, a namespace twice).
+`` `Fail `` set, a namespace twice, a step label over 256 or a namespace over 128 characters).
 
 `ensure_clean labels` reads every label's status and, unless each is `Ready`, logs what `migrate` would do and
 raises `Error.Exn (Migration_not_clean _)`, so the application doesn't start. Rows outside the set (orphaned) and
@@ -666,6 +668,15 @@ CI, `dune-release`).
 `make release-check` runs dune-release's checks (lint, build and tests of the package, the change log) before a
 release. dune-release reads the version from the first heading of `CHANGELOG.md`, so a release's heading stays
 `## [X.Y.Z] - date` with its link as a reference at the bottom.
+
+CI's `opam package` jobs test the package like opam-repository's CI will: installed by opam from an archive, without a
+database, on Debian with OCaml 5.5, and with OCaml 5.0 and the oldest dependencies `veins.opam` allows; then
+an application of its own (`test/package`) uses it. A release waits for them. opam-repository's CI covers more OCaml
+versions, distributions and architectures.
+
+`make test-package` runs the same locally on the committed state, for any OCaml version, e.g.
+`make test-package MODE=lower-bounds OCAML=5.2.1`, or `MODE=drivers`, which installs veins without a driver and then
+adds one after the other. It compiles that OCaml first and leaves its files in a temporary directory.
 
 Once per machine: `opam install dune-release`, then `dune-release config` with your GitHub user and your fork of
 opam-repository (`dune-release opam submit` pushes the package's branch there), and a GitHub token with `repo`

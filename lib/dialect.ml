@@ -109,6 +109,9 @@ let unlock dialect =
   | Postgresql -> "SELECT CASE WHEN pg_advisory_unlock(hashtext(?)) THEN 1 ELSE 0 END"
 ;;
 
+let max_namespace_length = 128
+let max_label_length = 256
+
 let create_migration_table dialect ~table =
   match dialect with
   | Mariadb ->
@@ -116,8 +119,8 @@ let create_migration_table dialect ~table =
       {|CREATE TABLE IF NOT EXISTS %s (
           id          BIGINT       NOT NULL AUTO_INCREMENT,
           uuid        BINARY(16)   NOT NULL,
-          namespace   VARCHAR(128) NOT NULL,
-          label       VARCHAR(256) NOT NULL,
+          namespace   VARCHAR(%d) NOT NULL,
+          label       VARCHAR(%d) NOT NULL,
           status      ENUM('applied','failed') NOT NULL DEFAULT 'applied',
           last_error  TEXT         NULL,
           run_at      DATETIME(3)  NULL,
@@ -127,14 +130,16 @@ let create_migration_table dialect ~table =
           UNIQUE KEY %s_uuid (uuid)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci|}
       table
+      max_namespace_length
+      max_label_length
       table
   | Postgresql ->
     Format.asprintf
       {|CREATE TABLE IF NOT EXISTS %s (
           id          BIGINT       GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
           uuid        UUID         NOT NULL,
-          namespace   VARCHAR(128) NOT NULL,
-          label       VARCHAR(256) NOT NULL,
+          namespace   VARCHAR(%d) NOT NULL,
+          label       VARCHAR(%d) NOT NULL,
           status      VARCHAR(16)  NOT NULL DEFAULT 'applied'
                       CONSTRAINT %s_status CHECK (status IN ('applied', 'failed')),
           last_error  TEXT         NULL,
@@ -144,6 +149,8 @@ let create_migration_table dialect ~table =
           CONSTRAINT %s_uuid UNIQUE (uuid)
         )|}
       table
+      max_namespace_length
+      max_label_length
       table
       table
 ;;

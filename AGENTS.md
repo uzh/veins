@@ -16,12 +16,15 @@ make lint-opam      # opam lint *.opam
 make watch          # dune build @all --watch
 make deps           # opam install . --deps-only --with-test
 make release-check  # dune-release check (lint, build + tests of the package, CHANGELOG)
+make test-package   # what opam-repository's CI does with the committed package (MODE=…, OCAML=…)
 make opam-release   # on the release tag: dune-release distrib, publish, opam pkg, opam submit
 ```
 
 Integration tests require live MariaDB and PostgreSQL containers. All suites are `tests` stanzas, so `dune test` runs them.
 A suite whose `MARIADB_URL` / `POSTGRES_URL` is unset is skipped (`Suite.require_url`), so the package's tests pass
 without a database (opam-repository's CI, dune-release); the devcontainer sets the URLs.
+`scripts/test-package.sh` rehearses opam-repository's CI: HEAD as an archive in an opam repository, installed with its
+tests, with the oldest dependencies, or driver by driver; CI's `package` job runs it in the `ocaml/opam` images.
 Run a single suite with `dune build @test/unit/runtest` (or `test/mariadb`, `test/postgresql`).
 Inside the devcontainer, use the `.devcontainer/Makefile` which pre-sets the correct URLs:
 
@@ -53,6 +56,7 @@ make test
 | `test/common/` | Helpers shared by the integration suites (`veins_test_common`) |
 | `test/mariadb/`, `test/postgresql/` | Integration suites per dialect (`test/common/suite.ml`), each links only its driver |
 | `test/offline/` | Resilience and role checks against a fake server (MariaDB driver, no database) |
+| `test/package/` | An application of its own using the installed package (`check.sh`, run by `scripts/test-package.sh`; not part of `dune test`) |
 | `doc/index.mld` | Package landing page of the odoc docs (https://uzh.github.io/veins/) |
 | `dune-project` | Source of truth for the package and its dependencies (drivers are `depopts`) |
 
@@ -93,7 +97,8 @@ libraries' `Pools.Make_with_options` / `Plain.Make_with_options` take `database`
 `Pool.ping` passes `~quiet:true`. Raise new statement errors through `fail`. `is_connection_error` (`Pools_sig.Sig`, and `failure.connection_error`)
 answers for what a statement raised with the driver's `is_connection_error` that drops pools: keep the two in step.
 
-A connection error drops only the pool it happened on (`settle` / `disconnect_entry ~pool`), then the pool backs
+A connection error drops only the pool it happened on (`settle` / `disconnect_entry ~pool`; `is_foreign` tells
+another database's error, met in a callback, by its URL), then the pool backs
 off: `fetch_key` fails fast until `retry_at`, then hands the new pool to one statement (`probe`) until that
 settled. Every path that takes a pool from `fetch_key` must go through `settle` (or, returning results like
 `Pool.use`, `record` / `record_exn`), or the probe is never released.
@@ -128,6 +133,10 @@ caqti-driver-mariadb 3.1 leaves `autocommit` off after a rollback (also in caqti
 Caqti pool (`run`, `with_pool_connection`), so contexts and callbacks only ever see fixed connections: never pass
 on a connection taken from the Caqti pool without it, and add new driver workarounds there.
 
+caqti-driver-postgresql 3.1 raises a connection lost while waiting (`Postgresql.Error`) instead of returning it.
+`Driver.lost_connection` reads that exception; `Connection.fixed ~driver` returns it as an error from every function of
+the connection, and `Connection.Internal.connecting` (in `use_pool` and `Connection.test`) while connecting.
+
 ### Migrations
 
 Roll-forward only: no downs, a mistake is fixed by a new migration. Steps are tracked individually by UUID in `veins_migration_state`, one row per step, updated in place:
@@ -150,7 +159,7 @@ login runs them; CI points `dry-run` at production).
 **Internal upgrades** (`internal_upgrades` in `Make_internal`) are veins' own changes to its state table: an ordered
 list, each detecting whether it's needed (`information_schema`), run (`setup`) under the lock before anything writes the
 state: by `migrate` only once `Dry_run.decide` let it run (a refused run must not create the table, or an uninitialized
-database stops being one), and by `Import.run`. Never tracked in the table.
+database stops being one), and by `Import.run` once the steps it writes fit the table (for the same reason). Never tracked in the table.
 A new change to the table is one more entry with its SQL in `dialect.ml`, plus a case in `read_rows` for the layout
 before it (reads run without the upgrades) and a test upgrading every older layout. The upgrade to the current
 layout is one-way.
@@ -169,6 +178,9 @@ such a request. `Driver.Sig` is the only per-driver part: reading the driver's e
 `Veins_postgresql.Driver`, `Driver.Generic`).
 
 ### Error handling
+
+Print Caqti errors with `Error.show_caqti` / `pp_caqti`, never `Caqti.Error.show` / `pp`, which show a password given
+in the URL's query.
 
 Query helpers raise (not `result` returns): `Error.Failed` for what the database or driver reported (label, login,
 role, untouched Caqti error; match with `Error.cause_of_exn`), `Error.Exn` for errors veins detects itself (unknown

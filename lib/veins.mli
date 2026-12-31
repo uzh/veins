@@ -109,7 +109,10 @@ module Ctx : module type of struct
 
 (** Caqti connections with the driver bugs veins knows of worked around;
     veins only hands out such connections. *)
-module Connection = Connection
+module Connection : module type of struct
+    include Connection
+  end
+  with module Internal := Connection.Internal
 
 (** Error types and exceptions raised by query helpers. *)
 module Error = Error

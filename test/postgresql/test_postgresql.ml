@@ -20,6 +20,7 @@ module Suite = Suite.Make (struct
 
     let utc_offset_sql = "SELECT EXTRACT(TIMEZONE FROM now())::int"
     let connection_id_sql = "SELECT pg_backend_pid()"
+    let sleep_sql = "SELECT 1 FROM pg_sleep(10)"
     let current_user_sql = "SELECT CURRENT_USER::text"
 
     let statement_timeout_sql =

@@ -68,6 +68,7 @@ module Proxy = struct
     ; target : Unix.sockaddr
     ; lock : Mutex.t
     ; mutable down : bool
+    ; mutable cut_on : string option
     ; mutable open_fds : Unix.file_descr list
     }
 
@@ -86,7 +87,7 @@ module Proxy = struct
   let close = quietly Unix.close
 
   (* Copies until either side ends, then cuts both so the other pump ends too. *)
-  let pump ~src ~dst =
+  let pump ?(cuts = fun (_ : string) -> false) ~src ~dst () =
     let buffer = Bytes.create 16384 in
     let rec write offset length =
       if length > 0
@@ -97,6 +98,7 @@ module Proxy = struct
     let rec loop () =
       match Unix.read src buffer 0 (Bytes.length buffer) with
       | 0 -> ()
+      | n when cuts (Bytes.sub_string buffer 0 n) -> ()
       | n ->
         write 0 n;
         loop ()
@@ -121,9 +123,14 @@ module Proxy = struct
       in
       if accepted
       then (
+        let cuts sent =
+          locked t (fun () -> t.cut_on)
+          |> CCOption.exists (fun sub ->
+            CCString.mem ~sub (CCString.lowercase_ascii sent))
+        in
         let pumps =
-          [ Thread.create (fun () -> pump ~src:client ~dst:upstream) ()
-          ; Thread.create (fun () -> pump ~src:upstream ~dst:client) ()
+          [ Thread.create (pump ~cuts ~src:client ~dst:upstream) ()
+          ; Thread.create (pump ~src:upstream ~dst:client) ()
           ]
         in
         CCList.iter Thread.join pumps;
@@ -172,7 +179,14 @@ module Proxy = struct
       | Unix.ADDR_UNIX _ -> failwith "expected an inet socket"
     in
     let t =
-      { socket; port; target; lock = Mutex.create (); down = false; open_fds = [] }
+      { socket
+      ; port
+      ; target
+      ; lock = Mutex.create ()
+      ; down = false
+      ; cut_on = None
+      ; open_fds = []
+      }
     in
     ignore (Thread.create accept_loop t : Thread.t);
     let proxied = Uri.with_port (Uri.with_host uri (Some "127.0.0.1")) (Some port) in
@@ -188,6 +202,10 @@ module Proxy = struct
     CCList.iter cut fds;
     Lwt.return_unit
   ;;
+
+  (** [set_cut_on t (Some text)] cuts a connection instead of forwarding a
+      message to the database that has [text] (in lowercase) in it. *)
+  let set_cut_on t text = locked t (fun () -> t.cut_on <- text)
 
   let stop t =
     let%lwt () = set_down t true in

@@ -72,6 +72,16 @@ val failure
   -> Caqti.Error.t
   -> failure
 
+(** A caqti error as [Caqti.Error.show] prints it, but without the
+    password of a [password] or [sslpassword] query parameter in its URL:
+    caqti masks the one of [user:password@] only. Veins renders
+    every caqti error this way, also in [Printexc.to_string] of {!Failed} and
+    [Caqti.Error.Exn]; print the untouched [error] of a {!type-failure}, or what
+    [Pool.use] returns, with it too. *)
+val show_caqti : Caqti.Error.t -> string
+
+val pp_caqti : Format.formatter -> Caqti.Error.t -> unit
+
 (** caqti's classification of a statement the server rejected. [None] for
     errors that carry no cause (connecting, encoding, decoding). *)
 val cause : Caqti.Error.t -> Caqti.Error.cause option

@@ -8,6 +8,23 @@ let src = Logs.Src.create "veins.pools"
 
 module Log = (val Logs.src_log src : Logs.LOG)
 
+(* Veins' own error of a pool that has no free connection, as Caqti's: a
+   message of its own, as it is a [`Connect_failed] but no lost connection. *)
+type Caqti.Error.msg += Not_acquired of string
+
+let () =
+  Caqti.Error.define_msg
+    ~pp:(fun fmt -> function[@warning "-4"]
+       | Not_acquired message -> Caqti.Error.pp_msg fmt (Caqti.Error.Msg message)
+       | msg -> Caqti.Error.pp_msg fmt msg)
+    [%extension_constructor Not_acquired]
+;;
+
+let is_not_acquired : Caqti.Error.t -> bool = function[@warning "-4"]
+  | `Connect_failed { Caqti.Error.msg = Not_acquired (_ : string); _ } -> true
+  | _ -> false
+;;
+
 module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.OptionsSig) :
   Pools_sig.Sig with module Config = Config = struct
   module Config = Config
@@ -151,9 +168,12 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
         label, None)
   ;;
 
+  let lost_connection error =
+    Config.Driver.is_connection_error error && not (is_not_acquired error)
+  ;;
+
   let is_connection_error = function[@warning "-4"]
-    | Error.Failed { Error.error; _ } | Caqti.Error.Exn error ->
-      Config.Driver.is_connection_error error
+    | Error.Failed { Error.error; _ } | Caqti.Error.Exn error -> lost_connection error
     | Error.Exn (Error.Connection_failed _) -> true
     | _ -> false
   ;;
@@ -236,7 +256,7 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
               ; login = Entity.Login.name login
               ; role
               ; needs
-              ; message = Caqti.Error.show error
+              ; message = Error.show_caqti error
               })
        else Error.Failed (Error.failure ?role ~login label error))
   ;;
@@ -269,6 +289,15 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
     Caqti_lwt_unix.connect_pool ~pool_config ~post_connect (Entity.Url.to_connect_uri url)
   ;;
 
+  let driver = (module Config.Driver : Driver.Sig)
+
+  let fixed_connection key connection =
+    let url =
+      Pools_tbl.find_opt pools key |> CCOption.map (fun (entry : entry) -> entry.url)
+    in
+    Connection.fixed ~driver ?url connection
+  ;;
+
   let failed { key; _ } error =
     Error.Failed (Error.failure ~login:(Key.login key) (fst key) error)
   ;;
@@ -291,7 +320,7 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
     | Error error when entry.required -> raise (failed entry error)
     | Error error ->
       Log.warn (fun m ->
-        m ~tags:(tags_of_key entry.key) "Failed to connect: %a" Caqti.Error.pp error);
+        m ~tags:(tags_of_key entry.key) "Failed to connect: %a" Error.pp_caqti error);
       failing entry error
     | Ok pool -> { entry with connection = Open pool }
   ;;
@@ -332,7 +361,7 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
           (Key.show key)
           (CCOption.map_or
              ~default:""
-             (Format.asprintf " with error: %a" Caqti.Error.pp)
+             (Format.asprintf " with error: %a" Error.pp_caqti)
              error));
       Pools_tbl.replace
         pools
@@ -363,11 +392,27 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
     | Some _ | None -> ()
   ;;
 
-  (* Only a broken connection invalidates the pool; a constraint violation or
-     a syntax error leaves it alone. *)
+  (* A callback may run statements on other databases while it holds a
+     connection of this pool: whether [error] is one of theirs, by the URL it
+     names. One without a URL (made by the application) counts as the
+     pool's. *)
+  let is_foreign key error =
+    let uri = Caqti.Error.uri error in
+    match Pools_tbl.find_opt pools key with
+    | None -> false
+    | Some { url; _ } ->
+      not (Uri.equal uri Uri.empty || Uri.equal uri (Entity.Url.to_connect_uri url))
+  ;;
+
+  (* Only a broken connection of its own invalidates the pool; a constraint
+     violation or a syntax error leaves it alone, and another database's
+     outage says nothing about it, nor does waiting in vain for a free one. *)
   let record key pool = function
     | Ok (_ : _) -> mark_healthy key pool
-    | Error error when Config.Driver.is_connection_error error ->
+    | Error error when is_not_acquired error -> release_probe key pool
+    | Error error when lost_connection error && is_foreign key error ->
+      release_probe key pool
+    | Error error when lost_connection error ->
       disconnect_entry ~error ~pool key;
       log_pools ()
     | Error (_ : Caqti.Error.t) -> mark_healthy key pool
@@ -376,8 +421,8 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
   (* What [f] raised, on its way out: a lost connection drops the pool too,
      reported by veins or by Caqti ([Caqti_lwt.or_fail]). *)
   let record_exn key pool = function
-    | (Error.Failed { Error.error; _ } | Caqti.Error.Exn error)
-      when Config.Driver.is_connection_error error -> record key pool (Error error)
+    | (Error.Failed { Error.error; _ } | Caqti.Error.Exn error) when lost_connection error
+      -> record key pool (Error error)
     | (_ : exn) -> release_probe key pool
   ;;
 
@@ -447,21 +492,25 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
      of the next waiter): once it is served, it returns the connection
      unused. *)
   let use_pool ?quiet ?request ?role key pool f =
+    let use f =
+      let borrow f = Caqti_lwt_unix.Pool.use f pool in
+      match Pools_tbl.find_opt pools key with
+      | None -> borrow f
+      | Some { url; _ } -> Connection.Internal.connecting ~driver ~url borrow f
+    in
     match options.Pool_options.acquire_timeout with
-    | None -> Caqti_lwt_unix.Pool.use f pool
+    | None -> use f
     | Some timeout ->
       let acquired, wake = Lwt.wait () in
       let abandoned = ref false in
       let used =
-        Caqti_lwt_unix.Pool.use
-          (fun connection ->
-             if !abandoned
-             then Lwt_result.return None
-             else (
-               Lwt.wakeup_later wake ();
-               let%lwt result = f connection in
-               Lwt_result.return (Some result)))
-          pool
+        use (fun connection ->
+          if !abandoned
+          then Lwt_result.return None
+          else (
+            Lwt.wakeup_later wake ();
+            let%lwt result = f connection in
+            Lwt_result.return (Some result)))
       in
       let result () =
         match%lwt used with
@@ -599,7 +648,7 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
       | key ->
         let rec connect entry =
           match entry.connection with
-          | Fail error -> Error (Error.Connection_failed (Caqti.Error.show error))
+          | Fail error -> Error (Error.Connection_failed (Error.show_caqti error))
           | Open _ -> Ok ()
           | Close ->
             let entry =
@@ -628,7 +677,7 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
         (function
           | Error.Exn error -> Lwt_result.fail error
           | Error.Failed { Error.error; _ } ->
-            Lwt_result.fail (Error.Connection_failed (Caqti.Error.show error))
+            Lwt_result.fail (Error.Connection_failed (Error.show_caqti error))
           | exn -> Lwt.reraise exn)
     ;;
 
@@ -692,7 +741,7 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
         Lwt_list.fold_left_s
           (fun result url ->
              match result with
-             | Ok () -> Connection.test ~post_connect url
+             | Ok () -> Connection.test ~driver ~post_connect url
              | Error (_ : Error.t) -> Lwt.return result)
           (Ok ())
           urls
@@ -704,14 +753,14 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
     (* Veins' own connection errors (an exhausted pool) as Caqti's. The URI
        only names the database: [Url.show] masks the password, also one in
        the query, which Caqti's printer would show. *)
-    let connect_failed key message =
+    let connect_failed key msg =
       let uri =
         CCOption.map_or
           ~default:Uri.empty
           (fun entry -> Uri.of_string (Entity.Url.show entry.url))
           (Pools_tbl.find_opt pools key)
       in
-      Caqti.Error.connect_failed ~uri (Caqti.Error.Msg message)
+      Caqti.Error.connect_failed ~uri msg
     ;;
 
     (* What [fetch_key] and [use_pool] raise for a pool that can't give a
@@ -719,8 +768,10 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
     let no_connection key ~fetching exn =
       match[@warning "-4"] exn with
       | Error.Failed { Error.error; _ } when fetching -> Some error
-      | Error.Exn (Error.Connection_failed message | Error.Acquire_timeout message) ->
-        Some (connect_failed key message)
+      | Error.Exn (Error.Connection_failed message) ->
+        Some (connect_failed key (Caqti.Error.Msg message))
+      | Error.Exn (Error.Acquire_timeout message) ->
+        Some (connect_failed key (Not_acquired message))
       | _ -> None
     ;;
 
@@ -739,7 +790,7 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
         let raised_by_f = ref None in
         let run connection =
           Lwt.catch
-            (fun () -> f (Connection.fixed connection))
+            (fun () -> f (fixed_connection key connection))
             (fun exn ->
                raised_by_f := Some exn;
                Lwt.reraise exn)
@@ -803,7 +854,8 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
       let%lwt key, pool =
         statement_pool ?request ~role (Ctx.label ctx) (Entity.Role.login (Ctx.role ctx))
       in
-      use_pool ?request ~role key pool (fun connection -> f (Connection.fixed connection))
+      use_pool ?request ~role key pool (fun connection ->
+        f (fixed_connection key connection))
       |> settle ?request ~role ~needs key pool
   ;;
 
@@ -858,7 +910,9 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
 
   (* The connection may come from elsewhere than veins: fix it (again). *)
   let connection_transaction connection fn =
-    let (module Connection : Caqti_lwt.CONNECTION) = Connection.fixed connection in
+    let (module Connection : Caqti_lwt.CONNECTION) =
+      Connection.fixed ~driver connection
+    in
     Connection.with_transaction fn
   ;;
 
@@ -894,7 +948,7 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
     let role = Entity.Role.name role in
     let%lwt key, pool = statement_pool ~role label login in
     use_pool ~role key pool (fun connection ->
-      f (Connection.fixed connection) |> Lwt_result.ok)
+      f (fixed_connection key connection) |> Lwt_result.ok)
     |> settle ~role key pool
   ;;
 
@@ -923,7 +977,7 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
         | Error error ->
           Lwt.return
             (Log.warn (fun m ->
-               m ~tags:(Ctx.tags ctx) "Rollback failed: %a" Caqti.Error.pp error))
+               m ~tags:(Ctx.tags ctx) "Rollback failed: %a" Error.pp_caqti error))
       in
       Lwt.reraise exn
     in

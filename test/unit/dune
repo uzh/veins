@@ -3,7 +3,7 @@
 (tests
  (names test_entity test_migration test_dialect)
  (package veins)
- (libraries veins caqti lwt alcotest containers uuidm)
+ (libraries veins caqti lwt alcotest fmt containers uuidm)
  ; tests match one expected error and read records of veins' modules unqualified
  (flags
   (:standard -w -4-40))

@@ -104,7 +104,8 @@ module type Sig = sig
       -> Entity.Database.t list
 
     (** The Caqti pool of the label. Connections taken from it directly are
-        the driver's own: pass them through {!Veins.Connection.fixed}.
+        the driver's own: pass them through {!Veins.Connection.fixed}, with the
+        [driver].
 
         @raise Veins.Error.Exn [Database_not_registered].
         @raise Veins.Error.Failed while a pool that lost its database waits to reconnect.

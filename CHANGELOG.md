@@ -7,6 +7,43 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 ### Fixed
 
 - The typing tests failed on OCaml 5.2, whose type errors quote the variant tag (`"`Write"`).
+- Two tests didn't compile on OCaml 5.0 and 5.1: they use `fmt` without declaring it.
+- A connection error of another database, met in a callback that holds a connection (`connection_ctx`,
+  `transaction_ctx`, `query`, `Pool.use`), no longer drops the held connection's pool: one database's outage made a
+  healthy one fail too, with the other's error.
+- Migrations: a failed step is recorded, and blocks the next run, also when its error is larger than MariaDB's `TEXT`
+  (a step with much SQL); `last_error` is cut at 60000 bytes.
+- 💥 Migrations: `migrate` refuses pending steps whose label (256 characters) or namespace (128) is too long for the
+  state table, with the new `Refusal.Too_long`. MariaDB committed such a step's DDL without recording it, and ran it
+  again the next time.
+- PostgreSQL: a connection lost while a statement waited for its answer raised the driver's `Postgresql.Error`: it
+  wasn't recognised by `is_connection_error`, not reported to `on_failure`, and didn't drop the pool. It is an
+  `Error.Failed` (an `Error` from `Pool.use` and in callbacks) like any lost connection now, also when it is lost
+  while connecting.
+- `Pool.use` within a callback of the same database: an acquire timeout the callback returned or raised as Caqti's
+  error no longer drops the pool, which was only busy, and `is_connection_error` is false for it.
+- `Import.run` refuses steps whose label or namespace is too long for the state table before it writes anything. The
+  database's error came after the state table was created, and with an empty one `migrate` took the database for a new
+  one.
+- A password given as a `password` or `sslpassword` query parameter of the URL no longer shows in veins' errors and
+  logs, nor in `Printexc.to_string` of `Error.Failed` and `Caqti.Error.Exn`.
+- CI installs veins' dependencies anew every week instead of keeping them until the opam file changes, so its
+  package scan sees fixed releases (asn1-combinators 0.4.0 for
+  [OSEC-2026-32](https://osv.dev/vulnerability/OSEC-2026-32), which veins only gets through Caqti's x509).
+
+### Added
+
+- `Error.show_caqti` / `pp_caqti`: a Caqti error without any password of its URL, for the ones an application prints
+  itself.
+- `Dialect.max_label_length`, `Dialect.max_namespace_length`.
+- `Connection.fixed` and `Connection.test` take the `?driver` whose exceptions they return as errors, `fixed` also the
+  `?url` to name in them.
+
+### Changed
+
+- 💥 `Driver.Sig` has a new function, `lost_connection`. A driver module of your own that includes `Driver.Generic` gets
+  it from there.
+- The code is formatted with ocamlformat 0.30.0.
 
 ## [0.3.1] - 2026-11-23
 

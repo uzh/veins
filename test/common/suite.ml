@@ -20,6 +20,9 @@ module type Dialect = sig
   (** The server-side id of the current connection, as an int. *)
   val connection_id_sql : string
 
+  (** Answers with an int after 10 seconds. *)
+  val sleep_sql : string
+
   (** The database user of the current connection, as a string. *)
   val current_user_sql : string
 
@@ -1090,6 +1093,176 @@ module Make (D : Dialect) = struct
     Lwt.return_unit
   ;;
 
+  (* A connection lost while a statement waits for its answer, or while it is
+     still being set up: the driver of PostgreSQL raises its library's
+     exception there, veins reports both like any lost connection. *)
+  let test_lost_while_waiting () =
+    let%lwt proxy, proxied =
+      Net.Proxy.start ~default_port:D.default_port (Uri.of_string url)
+    in
+    let label = Label.create "veins_lost_waiting" in
+    let proxied = Url.create (Uri.to_string proxied) in
+    let sleep = int_query D.sleep_sql in
+    let sleep_on (module C : Caqti_lwt.CONNECTION) = C.find (Request.caqti sleep) () in
+    let failed name = function
+      | Error.Failed { Error.error; _ } as exn ->
+        Alcotest.(check bool)
+          (Format.asprintf "%s: a connection error: %a" name Error.pp_caqti error)
+          true
+          (Reporting.is_connection_error exn)
+      | exn -> Alcotest.failf "%s: expected Failed, got %s" name (Printexc.to_string exn)
+    in
+    let dropped name ~reports run =
+      Reporting.Pool.reset (Database.create label proxied);
+      failures := [];
+      let%lwt before = Reporting.Pool.fetch label in
+      let%lwt () = run () in
+      let reported = !failures in
+      failures := [];
+      Alcotest.(check (list bool))
+        (name ^ ": reported once, as a connection error")
+        (if reports then [ true ] else [])
+        (CCList.map
+           (fun { Pool_options.connection_error; _ } -> connection_error)
+           reported);
+      let%lwt () = Net.Proxy.set_down proxy false in
+      Net.Proxy.set_cut_on proxy None;
+      let%lwt after = Reporting.Pool.fetch label in
+      Alcotest.(check bool) (name ^ ": pool dropped") false (before == after);
+      let%lwt one = Reporting.find (Reporting.label_ctx ~role:owner label) ping () in
+      Lwt.return (Alcotest.(check int) (name ^ ": reconnects") 1 one)
+    in
+    let cut_during run =
+      let running = run () in
+      let%lwt () = Lwt_unix.sleep 0.5 in
+      let%lwt () = Net.Proxy.set_down proxy true in
+      running
+    in
+    let raises name run () = expect_exn name (fun () -> cut_during run) (failed name) in
+    Lwt.finalize
+      (fun () ->
+         let%lwt () =
+           dropped "a statement" ~reports:true
+           @@ raises "a statement" (fun () ->
+             Reporting.find (Reporting.label_ctx ~role:owner label) sleep ())
+         in
+         let%lwt () =
+           dropped "in a transaction" ~reports:true
+           @@ raises "in a transaction" (fun () ->
+             Reporting.transaction_ctx ~role:owner label (fun ctx ->
+               Reporting.find ctx sleep ()))
+         in
+         let%lwt () =
+           dropped "transaction" ~reports:true
+           @@ raises "transaction" (fun () ->
+             Reporting.transaction
+               ~needs:Need.none
+               (Reporting.label_ctx ~role:owner label)
+               sleep_on)
+         in
+         let%lwt () =
+           dropped "Pool.use" ~reports:false (fun () ->
+             match%lwt cut_during (fun () -> Reporting.Pool.use label sleep_on) with
+             | Ok (_ : int) -> Alcotest.fail "Pool.use: expected an error"
+             | Error error ->
+               Lwt.return
+                 (Alcotest.(check bool)
+                    "Pool.use: a connection error"
+                    true
+                    (Db.Config.Driver.is_connection_error error)))
+         in
+         (* both drivers set the session's time zone when connecting *)
+         let%lwt () =
+           dropped "connecting" ~reports:true (fun () ->
+             Net.Proxy.set_cut_on proxy (Some "zone");
+             expect_exn
+               "connecting"
+               (fun () -> Reporting.find (Reporting.label_ctx ~role:owner label) ping ())
+               (failed "connecting"))
+         in
+         Net.Proxy.set_cut_on proxy (Some "zone");
+         let%lwt tested =
+           Connection.test ~driver:(module Db.Config.Driver : Driver.Sig) proxied
+         in
+         Lwt.return
+           (match tested with
+            | Error (Error.Connection_failed (_ : string)) -> ()
+            | Error error -> Alcotest.failf "Connection.test: %s" (Error.show error)
+            | Ok () -> Alcotest.fail "Connection.test: expected an error"))
+      (fun () ->
+         Reporting.Pool.drop label;
+         Net.Proxy.stop proxy)
+  ;;
+
+  (* A callback that waited in vain for a second connection of its own
+     database: the pool is busy, not broken. The error's URL has no password,
+     so only without one in the pool's URL it is the pool's own; libpq takes
+     it from the environment instead. *)
+  let test_exhausted_pool_stays () =
+    let%lwt kind =
+      Db.query ~needs:Need.none (root_ctx ()) (fun (module C : Caqti_lwt.CONNECTION) ->
+        Lwt_result.return (Dialect.kind C.dialect))
+    in
+    let url =
+      let uri = Uri.of_string url in
+      match kind, Uri.password uri with
+      | Dialect.Postgresql, Some password ->
+        Unix.putenv "PGPASSWORD" password;
+        Uri.add_query_param' (Uri.with_password uri None) ("connect_timeout", "5")
+        |> Uri.to_string
+      | (Dialect.Postgresql | Dialect.Mariadb), _ -> url
+    in
+    let label = Label.create "veins_exhausted" in
+    let module Small =
+      Pools.Make_with_options
+        (struct
+          include Db.Config
+
+          let database_pool_size = 1
+        end)
+        (struct
+          let options = Pool_options.{ default with acquire_timeout = Some 0.2 }
+        end)
+    in
+    Small.Pool.add (Database.create label (Url.create url));
+    let ctx = Small.label_ctx ~role:owner label in
+    let nested _ = Small.Pool.use label (fun _ -> Lwt_result.return ()) in
+    let kept name run =
+      let%lwt (_ : int) = Small.find ctx ping () in
+      let%lwt before = Small.Pool.fetch label in
+      let%lwt () = run () in
+      let%lwt after = Small.Pool.fetch label in
+      Lwt.return (Alcotest.(check bool) (name ^ ": pool kept") true (before == after))
+    in
+    Lwt.finalize
+      (fun () ->
+         let%lwt () =
+           kept "a returned error" (fun () ->
+             match%lwt Small.Pool.use label nested with
+             | Ok () -> Alcotest.fail "expected an acquire timeout"
+             | Error error ->
+               Lwt.return
+                 (Alcotest.(check bool)
+                    "no connection error"
+                    false
+                    (Small.is_connection_error (Caqti.Error.Exn error))))
+         in
+         kept "a raised error" (fun () ->
+           expect_exn
+             "or_fail"
+             (fun () ->
+                Small.connection_ctx ~role:owner label (fun (_ : _ Ctx.t) ->
+                  Lwt.bind (nested ()) Caqti_lwt.or_fail))
+             (fun exn ->
+                Alcotest.(check bool)
+                  "raised: no connection error"
+                  false
+                  (Small.is_connection_error exn))))
+      (fun () ->
+         Small.Pool.drop label;
+         Lwt.return_unit)
+  ;;
+
   (* [Pool.use] returns Caqti's results; a
      statement error leaves the pool alone, exceptions pass through. *)
   let test_use () =
@@ -1157,6 +1330,59 @@ module Make (D : Dialect) = struct
         (fun exn -> Alcotest.(check bool) "passed through" true (exn == inner))
     in
     Lwt.return_unit
+  ;;
+
+  (* Another database's outage, met while a connection of [root] is held:
+     [root]'s pool stays, however the error comes out of the callback. *)
+  let test_other_database_outage_keeps_the_pool () =
+    let%lwt socket, port = Net.listen () in
+    let%lwt () = Net.close_quietly socket in
+    let gone = Label.create "veins_other_outage" in
+    let gone_url = Uri.with_port (Uri.with_host (Uri.of_string url) (Some "127.0.0.1")) in
+    let gone_url = Uri.to_string (gone_url (Some port)) in
+    let gone_ctx () = Db.label_ctx ~role:owner gone in
+    let use_gone () = Db.Pool.use gone (fun _ -> Lwt_result.return ()) in
+    let keeps name run =
+      (* a fresh pool for [gone], or its backoff would answer *)
+      Db.Pool.reset (Database.create gone (Url.create gone_url));
+      let%lwt before = Db.Pool.fetch root in
+      let%lwt () =
+        expect_exn name run (fun exn ->
+          Alcotest.(check bool)
+            (name ^ ": a connection error")
+            true
+            (Db.is_connection_error exn))
+      in
+      let%lwt after = Db.Pool.fetch root in
+      Lwt.return (Alcotest.(check bool) (name ^ ": pool kept") true (before == after))
+    in
+    Lwt.finalize
+      (fun () ->
+         let%lwt () =
+           keeps "a statement's exception" (fun () ->
+             Db.connection_ctx ~role:owner root (fun ctx ->
+               let%lwt (_ : int) = Db.find ctx ping () in
+               Db.find (gone_ctx ()) ping ()))
+         in
+         let%lwt () =
+           keeps "in a transaction" (fun () ->
+             Db.transaction_ctx ~role:owner root (fun (_ : _ Ctx.t) ->
+               Db.find (gone_ctx ()) ping ()))
+         in
+         let%lwt () =
+           keeps "or_fail" (fun () ->
+             Db.connection_ctx ~role:owner root (fun (_ : _ Ctx.t) ->
+               Lwt.bind (use_gone ()) Caqti_lwt.or_fail))
+         in
+         let%lwt () =
+           keeps "a returned error" (fun () ->
+             Db.query ~needs:Need.none (root_ctx ()) (fun _ -> use_gone ()))
+         in
+         let%lwt one = Db.find (root_ctx ()) ping () in
+         Lwt.return (Alcotest.(check int) "usable afterwards" 1 one))
+      (fun () ->
+         Db.Pool.drop gone;
+         Lwt.return_unit)
   ;;
 
   (* {1 Roles} *)
@@ -1862,6 +2088,94 @@ module Make (D : Dialect) = struct
       cleanup tables
     ;;
 
+    (* The error quotes the step's SQL, here more than MariaDB's TEXT holds:
+       the failed row is written all the same, and blocks the next run. *)
+    let test_failure_with_long_sql () =
+      let namespace = unique "long_sql" in
+      let module M = Single_set (struct
+          let policy = `Fail
+        end)
+      in
+      let sql =
+        Format.asprintf
+          "INSERT INTO veins_t_long_missing (a) VALUES ('%s')"
+          (CCString.repeat "\u{00e9}" 40_000)
+      in
+      M.register [ migration namespace "2024-01-01T00:00:00Z" [ "fill", sql ] ];
+      let%lwt () = fresh [] in
+      let%lwt (_ : string) = fails "missing table" (M.migrate root) in
+      let%lwt rows = rows namespace in
+      (match rows with
+       | [ ((_, _, "failed"), (Some error, 1)) ] ->
+         contains "keeps the cause" ~sub:"veins_t_long_missing" error
+       | _ -> Alcotest.failf "one failed row, got %d" (CCList.length rows));
+      let%lwt msg = fails "blocked" (M.migrate root) in
+      contains "blocked by the failed step" ~sub:"repaired by hand" msg;
+      cleanup []
+    ;;
+
+    (* A label the state table can't hold is refused before the step runs:
+       MariaDB would commit its DDL and then fail to record it. *)
+    let test_too_long_label () =
+      let namespace = unique "long_label" in
+      let module M = Single_set (struct
+          let policy = `Fail
+        end)
+      in
+      M.register
+        [ migration
+            namespace
+            "2024-01-01T00:00:00Z"
+            [ CCString.make 257 'l', "CREATE TABLE veins_t_long_label (id INTEGER)" ]
+        ];
+      let tables = [ "veins_t_long_label" ] in
+      let%lwt () = fresh tables in
+      let%lwt msg = fails "too long" (M.migrate root) in
+      contains "names the limit" ~sub:"at most 256" msg;
+      let%lwt exists = table_exists "veins_t_long_label" in
+      Alcotest.(check bool) "the step didn't run" false exists;
+      let longest = unique "longest_label" in
+      let module Longest = Single_set (struct
+          let policy = `Fail
+        end)
+      in
+      Longest.register
+        [ migration
+            longest
+            "2024-01-01T00:00:00Z"
+            [ ( CCString.repeat "\u{00e9}" 256
+              , "CREATE TABLE veins_t_long_label (id INTEGER)" )
+            ]
+        ];
+      let%lwt () = ok "the longest label" (Longest.migrate root) in
+      let%lwt statuses = status_of longest in
+      Alcotest.(check (list string)) "applied" [ "applied" ] statuses;
+      cleanup tables
+    ;;
+
+    (* An import checks the lengths too, before it creates the state table:
+       with an empty one, [migrate] would run the imported steps again. *)
+    let test_import_too_long_label () =
+      let namespace = unique "import_long" in
+      let module M = Single_set (struct
+          let policy = `Fail
+        end)
+      in
+      let long = migration namespace "2024-01-01T00:00:00Z" in
+      let long = long [ CCString.make 257 'l', "SELECT 1"; "short", "SELECT 1" ] in
+      M.register [ long ];
+      let entries =
+        [ { Migration.Import.namespace = long.namespace; applied = 2; failed = None } ]
+      in
+      with_state_aside
+      @@ fun () ->
+      let%lwt msg = fails "import" (M.Import.run ~source:(source entries) root) in
+      contains "names the limit" ~sub:"at most 256" msg;
+      contains "says so" ~sub:"nothing was imported" msg;
+      let%lwt created = table_exists state in
+      Lwt.return (Alcotest.(check bool) "no state table" false created)
+    ;;
+
     (* A database refusing the step's statement for lack of rights: the
        failure is recorded like any other. Needs the per-role users. *)
     let test_missing_rights () =
@@ -2504,6 +2818,12 @@ module Make (D : Dialect) = struct
         ; case "on_failure" `Quick test_on_failure
         ; case "Pool.use" `Quick test_use
         ; case "Pool.use callback exceptions" `Quick test_use_callback_exceptions
+        ; case "connection lost while waiting" `Quick test_lost_while_waiting
+        ; case "an exhausted pool stays" `Quick test_exhausted_pool_stays
+        ; case
+            "another database's outage keeps the pool"
+            `Quick
+            test_other_database_outage_keeps_the_pool
         ] )
     ; ( "roles"
       , [ case "roles run their statements" `Quick test_roles_run_their_statements
@@ -2520,6 +2840,12 @@ module Make (D : Dialect) = struct
         ; case "steps without SQL for the dialect" `Quick test_migration_dialects
         ; case "state table layout and upgrade" `Quick App_tests.test_state_table
         ; case "failure and repair by hand" `Quick App_tests.test_failure_and_repair
+        ; case
+            "failure with SQL larger than the error column"
+            `Quick
+            App_tests.test_failure_with_long_sql
+        ; case "too long label" `Quick App_tests.test_too_long_label
+        ; case "import of a too long label" `Quick App_tests.test_import_too_long_label
         ; case "missing rights fail the step" `Quick App_tests.test_missing_rights
         ; case
             "a failed step leaves nothing (PostgreSQL)"
