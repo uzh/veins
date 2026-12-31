@@ -234,7 +234,6 @@ The start of using the changelog. Preparations for our pilot version 0.1.0.
 - CI connects to its service containers on `127.0.0.1`.
 - The PostgreSQL init script used MariaDB syntax.
 
-[Unreleased]: https://github.com/uzh/veins/compare/0.3.1...HEAD
 [0.3.1]: https://github.com/uzh/veins/tree/0.3.1
 [0.3.0]: https://github.com/uzh/veins/tree/0.3.0
 [0.2.0]: https://github.com/uzh/veins/tree/0.2.0
