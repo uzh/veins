@@ -8,7 +8,8 @@ production, anything counted in round trips grows with the real network latency.
 
 ## Filed upstream
 
-Until a fixed Caqti release is out, veins keeps these workarounds:
+Until a fixed Caqti release is out, veins keeps these workarounds (#147 is fixed on Caqti's main branch since
+2026-12-10, but not released; checked on 2026-12-30):
 
 | Upstream                                                    | Issue                                                                       | Workaround in veins                                                                                    |
 |-------------------------------------------------------------|-----------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------|
