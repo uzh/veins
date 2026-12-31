@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 ### Fixed
 
 - The typing tests failed on OCaml 5.2, whose type errors quote the variant tag (`"`Write"`).
+- Two tests didn't compile on OCaml 5.0 and 5.1: they use `fmt` without declaring it.
 - A connection error of another database, met in a callback that holds a connection (`connection_ctx`,
   `transaction_ctx`, `query`, `Pool.use`), no longer drops the held connection's pool: one database's outage made a
   healthy one fail too, with the other's error.
