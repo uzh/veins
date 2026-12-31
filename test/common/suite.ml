@@ -2153,6 +2153,29 @@ module Make (D : Dialect) = struct
       cleanup tables
     ;;
 
+    (* An import checks the lengths too, before it creates the state table:
+       with an empty one, [migrate] would run the imported steps again. *)
+    let test_import_too_long_label () =
+      let namespace = unique "import_long" in
+      let module M = Single_set (struct
+          let policy = `Fail
+        end)
+      in
+      let long = migration namespace "2024-01-01T00:00:00Z" in
+      let long = long [ CCString.make 257 'l', "SELECT 1"; "short", "SELECT 1" ] in
+      M.register [ long ];
+      let entries =
+        [ { Migration.Import.namespace = long.namespace; applied = 2; failed = None } ]
+      in
+      with_state_aside
+      @@ fun () ->
+      let%lwt msg = fails "import" (M.Import.run ~source:(source entries) root) in
+      contains "names the limit" ~sub:"at most 256" msg;
+      contains "says so" ~sub:"nothing was imported" msg;
+      let%lwt created = table_exists state in
+      Lwt.return (Alcotest.(check bool) "no state table" false created)
+    ;;
+
     (* A database refusing the step's statement for lack of rights: the
        failure is recorded like any other. Needs the per-role users. *)
     let test_missing_rights () =
@@ -2822,6 +2845,7 @@ module Make (D : Dialect) = struct
             `Quick
             App_tests.test_failure_with_long_sql
         ; case "too long label" `Quick App_tests.test_too_long_label
+        ; case "import of a too long label" `Quick App_tests.test_import_too_long_label
         ; case "missing rights fail the step" `Quick App_tests.test_missing_rights
         ; case
             "a failed step leaves nothing (PostgreSQL)"

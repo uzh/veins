@@ -372,9 +372,9 @@ let unsupported_message kind unsupported =
 let is_continuation c = Char.code c land 0xC0 = 0x80
 let characters = CCString.fold (fun n c -> if is_continuation c then n else n + 1) 0
 
-(* What the state table can't hold of the pending steps. MariaDB would commit
-   such a step's DDL and then fail to record it. *)
-let too_long_message with_row (migrations : t list) =
+(* What the state table can't hold of steps about to be written, given as the
+   labels of a namespace. *)
+let too_long_message ~outcome steps =
   let too_long what value limit =
     let length = characters value in
     if length > limit
@@ -382,33 +382,41 @@ let too_long_message with_row (migrations : t list) =
       Some (Format.asprintf "%s '%s' (%d characters, at most %d)" what value length limit)
     else None
   in
-  let of_migration (mig : t) =
-    let pending =
-      CCList.filter
-        (fun { Resolved.id; _ } -> not (is_in with_row id))
-        (resolve_steps mig)
-    in
-    let namespace = Namespace.value mig.namespace in
-    if CCList.is_empty pending
-    then []
-    else
-      CCList.cons_maybe
-        (too_long "namespace" namespace Dialect.max_namespace_length)
-        (CCList.filter_map
-           (fun { Resolved.label; _ } ->
-              too_long
-                (Format.asprintf "migration '%s': step label" namespace)
-                label
-                Dialect.max_label_length)
-           pending)
+  let of_namespace (namespace, labels) =
+    let namespace = Namespace.value namespace in
+    CCList.cons_maybe
+      (too_long "namespace" namespace Dialect.max_namespace_length)
+      (CCList.filter_map
+         (fun label ->
+            too_long
+              (Format.asprintf "migration '%s': step label" namespace)
+              label
+              Dialect.max_label_length)
+         labels)
   in
-  match CCList.flat_map of_migration migrations with
+  match CCList.flat_map of_namespace steps |> CCList.uniq ~eq:CCString.equal with
   | [] -> None
   | messages ->
     Some
       (Format.asprintf
-         "Too long for the migration state table: %s; nothing was applied"
-         (CCString.concat ", " messages))
+         "Too long for the migration state table: %s; nothing was %s"
+         (CCString.concat ", " messages)
+         outcome)
+;;
+
+(* MariaDB would commit such a step's DDL and then fail to record it. *)
+let too_long_pending with_row (migrations : t list) =
+  migrations
+  |> CCList.filter_map (fun (mig : t) ->
+    match
+      CCList.filter
+        (fun { Resolved.id; _ } -> not (is_in with_row id))
+        (resolve_steps mig)
+    with
+    | [] -> None
+    | pending ->
+      Some (mig.namespace, CCList.map (fun { Resolved.label; _ } -> label) pending))
+  |> too_long_message ~outcome:"applied"
 ;;
 
 (* MariaDB's TEXT holds 65535 bytes, and the error quotes the step's SQL: cut
@@ -515,7 +523,7 @@ module Make_internal (Db : Pools_sig.Sig) = struct
 
   (* Veins' own changes to its state table, oldest first. Each one detects
      whether it is needed; they run under the lock before anything writes
-     the state ([migrate] once it decided to run, [Import.run]). Reads
+     the state ([migrate] and [Import.run], once they decided to run). Reads
      handle every layout, so deciding needs none of them. *)
   let internal_upgrades =
     [ (fun ctx ->
@@ -1091,7 +1099,7 @@ module Dry_run = struct
     in
     let orphaned = CCList.filter (fun (r : row) -> not (is_in ids r.uuid)) rows in
     let missing = unsupported dialect with_row ordered in
-    let too_long = too_long_message with_row ordered in
+    let too_long = too_long_pending with_row ordered in
     let newest_applied =
       CCList.fold_left
         (fun newest mig ->
@@ -1781,7 +1789,6 @@ module Make_app (Db : Pools_sig.Sig) (Set : Set_for) : App_sig = struct
       Runner.with_ctx ?role label
       @@ fun ctx ->
       let (_ : string), (_ : out_of_order_policy), migrations = Set.set_for label in
-      let%lwt () = Runner.setup ctx in
       let%lwt entries = Db.query ~needs:Entity.Need.none ctx Source.read in
       let%lwt rows = Runner.read_rows ctx in
       let report, to_insert =
@@ -1791,6 +1798,12 @@ module Make_app (Db : Pools_sig.Sig) (Set : Set_for) : App_sig = struct
           ~existing:(CCList.map (fun (r : row) -> r.uuid) rows)
           entries
       in
+      (* Before [setup]: with a state table but no rows, [migrate] would take
+         the database for a new one and run everything again. *)
+      CCList.map (fun (r : row) -> r.namespace, [ r.label ]) to_insert
+      |> too_long_message ~outcome:"imported"
+      |> CCOption.iter (fun msg -> raise (Error.Exn (Error.Migration_failed msg)));
+      let%lwt () = Runner.setup ctx in
       let%lwt () =
         Db.with_transaction ctx (fun ctx ->
           Lwt_list.iter_s
