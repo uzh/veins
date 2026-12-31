@@ -118,7 +118,8 @@ module type Sig = sig
         [Pool_options.reconnect_backoff].
 
         Connections taken from the pool directly are the driver's own:
-        pass them through {!Veins.Connection.fixed}.
+        pass them through {!Veins.Connection.fixed}, with the
+        [driver].
 
         @raise Veins.Error.Exn [Database_not_registered], [Login_not_configured].
         @raise Veins.Error.Failed while a pool that lost its database waits to reconnect.

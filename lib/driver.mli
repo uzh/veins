@@ -19,8 +19,15 @@ module type Sig = sig
   (** [true] when the database refused a statement for lack of privileges;
       veins then raises [Error.Permission_denied]. *)
   val is_permission_error : Caqti.Error.t -> bool
+
+  (** The driver's message for a lost connection its library raised as an
+      exception instead of returning it ([Veins.Connection.fixed] returns it as a
+      Caqti error), [None] for any other exception. {!is_connection_error}
+      must recognise a failed request with this message. *)
+  val lost_connection : exn -> Caqti.Error.msg option
 end
 
-(** Recognises only connect and load errors, and no permission errors: what
-    can be told without knowing the driver. *)
+(** Recognises only connect and load errors, no permission errors and no
+    exceptions: what can be told without knowing the driver. Include it in a
+    driver of your own to define only what differs. *)
 module Generic : Sig

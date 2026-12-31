@@ -1,6 +1,7 @@
 module type Sig = sig
   val is_connection_error : Caqti.Error.t -> bool
   val is_permission_error : Caqti.Error.t -> bool
+  val lost_connection : exn -> Caqti.Error.msg option
 end
 
 module Generic : Sig = struct
@@ -15,4 +16,5 @@ module Generic : Sig = struct
   ;;
 
   let is_permission_error (_ : Caqti.Error.t) = false
+  let lost_connection (_ : exn) = None
 end

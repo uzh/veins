@@ -156,11 +156,84 @@ module Fixed_mariadb (C : Caqti_lwt.CONNECTION) : Caqti_lwt.CONNECTION = struct
   ;;
 end
 
-let fixed ((module C : Caqti_lwt.CONNECTION) as connection) : Caqti_lwt.connection =
-  match Dialect.kind C.dialect with
-  | Dialect.Postgresql -> connection
-  | Dialect.Mariadb -> (module Fixed_mariadb (C))
+(* caqti-driver-postgresql raises a connection lost while it waits for an
+   answer: return it, from everything that waits for one. *)
+module Fixed_postgresql
+    (Lost : sig
+       val connection : exn -> Caqti.Error.msg option
+       val uri : Uri.t
+     end)
+    (C : Caqti_lwt.CONNECTION) : Caqti_lwt.CONNECTION = struct
+  include C
+
+  (* [Lwt.fail], here and in [connecting]: [Lwt.catch] runs its handler right
+     away for a promise that failed already, so [Lwt.reraise] would raise
+     instead of returning a failed promise, past the caller's [settle]. *)
+  let returned f =
+    Lwt.catch f (fun exn ->
+      match Lost.connection exn with
+      | Some msg ->
+        Lwt_result.fail (Caqti.Error.request_failed ~uri:Lost.uri ~query:"" msg)
+      | None -> Lwt.fail exn)
+  ;;
+
+  let call ~f req input = returned (fun () -> C.call ~f req input)
+  let set_statement_timeout timeout = returned (fun () -> C.set_statement_timeout timeout)
+  let start () = returned C.start
+  let commit () = returned C.commit
+  let rollback () = returned C.rollback
+  let deallocate req = returned (fun () -> C.deallocate req)
+  let exec req input = returned (fun () -> C.exec req input)
+
+  let exec_with_affected_count req input =
+    returned (fun () -> C.exec_with_affected_count req input)
+  ;;
+
+  let find req input = returned (fun () -> C.find req input)
+  let find_opt req input = returned (fun () -> C.find_opt req input)
+  let fold req f input acc = returned (fun () -> C.fold req f input acc)
+  let fold_s req f input acc = returned (fun () -> C.fold_s req f input acc)
+  let iter_s req f input = returned (fun () -> C.iter_s req f input)
+  let collect_list req input = returned (fun () -> C.collect_list req input)
+  let rev_collect_list req input = returned (fun () -> C.rev_collect_list req input)
+  let with_transaction f = returned (fun () -> C.with_transaction f)
+
+  let populate ~table ~columns row_type rows =
+    returned (fun () -> C.populate ~table ~columns row_type rows)
+  ;;
+end
+
+let fixed ?driver ?url ((module C : Caqti_lwt.CONNECTION) as connection)
+  : Caqti_lwt.connection
+  =
+  match Dialect.kind C.dialect, driver with
+  | Dialect.Mariadb, _ -> (module Fixed_mariadb (C))
+  | Dialect.Postgresql, None -> connection
+  | Dialect.Postgresql, Some (module Driver : Driver.Sig) ->
+    (module Fixed_postgresql
+              (struct
+                let connection = Driver.lost_connection
+                let uri = CCOption.map_or ~default:Uri.empty Entity.Url.to_connect_uri url
+              end)
+              (C))
 ;;
+
+module Internal = struct
+  let connecting ~driver:(module Driver : Driver.Sig) ~url connect f =
+    let connected = ref false in
+    Lwt.catch
+      (fun () ->
+         connect (fun connection ->
+           connected := true;
+           f connection))
+      (fun exn ->
+         match Driver.lost_connection exn with
+         | Some msg when not !connected ->
+           let uri = Entity.Url.to_connect_uri url in
+           Lwt_result.fail (Caqti.Error.connect_failed ~uri msg)
+         | Some _ | None -> Lwt.fail exn)
+  ;;
+end
 
 let set_fk_checks enabled =
   Dialect.request
@@ -237,10 +310,17 @@ let redacted url error =
     (in_userinfo @ in_query)
 ;;
 
-let test ?(post_connect = fun (_ : Caqti_lwt.connection) -> Lwt_result.return ()) url =
+let test
+      ?(driver = (module Driver.Generic : Driver.Sig))
+      ?(post_connect = fun (_ : Caqti_lwt.connection) -> Lwt_result.return ())
+      url
+  =
   match%lwt
-    Caqti_lwt_unix.with_connection (Entity.Url.to_connect_uri url) (fun connection ->
-      post_connect (fixed connection))
+    Internal.connecting
+      ~driver
+      ~url
+      (Caqti_lwt_unix.with_connection (Entity.Url.to_connect_uri url))
+      (fun connection -> post_connect (fixed ~driver ~url connection))
   with
   | Ok () -> Lwt_result.return ()
   | Error error -> Lwt_result.fail (Error.Connection_failed (redacted url error))

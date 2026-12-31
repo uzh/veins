@@ -129,6 +129,10 @@ caqti-driver-mariadb 3.1 leaves `autocommit` off after a rollback (also in caqti
 Caqti pool (`run`, `with_pool_connection`), so contexts and callbacks only ever see fixed connections: never pass
 on a connection taken from the Caqti pool without it, and add new driver workarounds there.
 
+caqti-driver-postgresql 3.1 raises a connection lost while waiting (`Postgresql.Error`) instead of returning it.
+`Driver.lost_connection` reads that exception; `Connection.fixed ~driver` returns it as an error from every function of
+the connection, and `Connection.Internal.connecting` (in `use_pool` and `Connection.test`) while connecting.
+
 ### Migrations
 
 Roll-forward only: no downs, a mistake is fixed by a new migration. Steps are tracked individually by UUID in `veins_migration_state`, one row per step, updated in place:

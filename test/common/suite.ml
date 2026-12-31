@@ -20,6 +20,9 @@ module type Dialect = sig
   (** The server-side id of the current connection, as an int. *)
   val connection_id_sql : string
 
+  (** Answers with an int after 10 seconds. *)
+  val sleep_sql : string
+
   (** The database user of the current connection, as a string. *)
   val current_user_sql : string
 
@@ -1090,8 +1093,107 @@ module Make (D : Dialect) = struct
     Lwt.return_unit
   ;;
 
-  (* [Pool.use] returns Caqti's results; a
-     statement error leaves the pool alone, exceptions pass through. *)
+  (* A connection lost while a statement waits for its answer, or while it is
+     still being set up: the driver of PostgreSQL raises its library's
+     exception there, veins reports both like any lost connection. *)
+  let test_lost_while_waiting () =
+    let%lwt proxy, proxied =
+      Net.Proxy.start ~default_port:D.default_port (Uri.of_string url)
+    in
+    let label = Label.create "veins_lost_waiting" in
+    let proxied = Url.create (Uri.to_string proxied) in
+    let sleep = int_query D.sleep_sql in
+    let sleep_on (module C : Caqti_lwt.CONNECTION) = C.find (Request.caqti sleep) () in
+    let failed name = function
+      | Error.Failed { Error.error; _ } as exn ->
+        Alcotest.(check bool)
+          (Format.asprintf "%s: a connection error: %a" name Error.pp_caqti error)
+          true
+          (Reporting.is_connection_error exn)
+      | exn -> Alcotest.failf "%s: expected Failed, got %s" name (Printexc.to_string exn)
+    in
+    let dropped name ~reports run =
+      Reporting.Pool.reset (Database.create label proxied);
+      failures := [];
+      let%lwt before = Reporting.Pool.fetch label in
+      let%lwt () = run () in
+      let reported = !failures in
+      failures := [];
+      Alcotest.(check (list bool))
+        (name ^ ": reported once, as a connection error")
+        (if reports then [ true ] else [])
+        (CCList.map
+           (fun { Pool_options.connection_error; _ } -> connection_error)
+           reported);
+      let%lwt () = Net.Proxy.set_down proxy false in
+      Net.Proxy.set_cut_on proxy None;
+      let%lwt after = Reporting.Pool.fetch label in
+      Alcotest.(check bool) (name ^ ": pool dropped") false (before == after);
+      let%lwt one = Reporting.find (Reporting.label_ctx ~role:owner label) ping () in
+      Lwt.return (Alcotest.(check int) (name ^ ": reconnects") 1 one)
+    in
+    let cut_during run =
+      let running = run () in
+      let%lwt () = Lwt_unix.sleep 0.5 in
+      let%lwt () = Net.Proxy.set_down proxy true in
+      running
+    in
+    let raises name run () = expect_exn name (fun () -> cut_during run) (failed name) in
+    Lwt.finalize
+      (fun () ->
+         let%lwt () =
+           dropped "a statement" ~reports:true
+           @@ raises "a statement" (fun () ->
+             Reporting.find (Reporting.label_ctx ~role:owner label) sleep ())
+         in
+         let%lwt () =
+           dropped "in a transaction" ~reports:true
+           @@ raises "in a transaction" (fun () ->
+             Reporting.transaction_ctx ~role:owner label (fun ctx ->
+               Reporting.find ctx sleep ()))
+         in
+         let%lwt () =
+           dropped "transaction" ~reports:true
+           @@ raises "transaction" (fun () ->
+             Reporting.transaction
+               ~needs:Need.none
+               (Reporting.label_ctx ~role:owner label)
+               sleep_on)
+         in
+         let%lwt () =
+           dropped "Pool.use" ~reports:false (fun () ->
+             match%lwt cut_during (fun () -> Reporting.Pool.use label sleep_on) with
+             | Ok (_ : int) -> Alcotest.fail "Pool.use: expected an error"
+             | Error error ->
+               Lwt.return
+                 (Alcotest.(check bool)
+                    "Pool.use: a connection error"
+                    true
+                    (Db.Config.Driver.is_connection_error error)))
+         in
+         (* both drivers set the session's time zone when connecting *)
+         let%lwt () =
+           dropped "connecting" ~reports:true (fun () ->
+             Net.Proxy.set_cut_on proxy (Some "zone");
+             expect_exn
+               "connecting"
+               (fun () -> Reporting.find (Reporting.label_ctx ~role:owner label) ping ())
+               (failed "connecting"))
+         in
+         Net.Proxy.set_cut_on proxy (Some "zone");
+         let%lwt tested =
+           Connection.test ~driver:(module Db.Config.Driver : Driver.Sig) proxied
+         in
+         Lwt.return
+           (match tested with
+            | Error (Error.Connection_failed (_ : string)) -> ()
+            | Error error -> Alcotest.failf "Connection.test: %s" (Error.show error)
+            | Ok () -> Alcotest.fail "Connection.test: expected an error"))
+      (fun () ->
+         Reporting.Pool.drop label;
+         Net.Proxy.stop proxy)
+  ;;
+
   let test_use () =
     let select_one (module C : Caqti_lwt.CONNECTION) = C.find (Request.caqti ping) () in
     let%lwt one = Db.Pool.use root select_one in
@@ -2622,6 +2724,7 @@ module Make (D : Dialect) = struct
         ; case "on_failure" `Quick test_on_failure
         ; case "Pool.use" `Quick test_use
         ; case "Pool.use callback exceptions" `Quick test_use_callback_exceptions
+        ; case "connection lost while waiting" `Quick test_lost_while_waiting
         ; case
             "another database's outage keeps the pool"
             `Quick

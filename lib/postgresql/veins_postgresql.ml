@@ -32,6 +32,16 @@ module Driver : Veins.Driver.Sig = struct
        | _ -> false)
     | (_ : Caqti.Error.t) -> false
   ;;
+
+  (* The driver catches this exception only until it first waits for the
+     server's answer. *)
+  let lost_connection = function[@warning "-4"]
+    | Postgresql.Error (Postgresql.Connection_failure _ as error) ->
+      Some
+        (Caqti_driver_postgresql.Connection_error_msg
+           { error; connection_status = Postgresql.Bad })
+    | _ -> None
+  ;;
 end
 
 module type CONFIG = sig

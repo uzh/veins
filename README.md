@@ -138,7 +138,9 @@ Functions that get the Caqti connection itself (`query`, `transaction`) get a `V
 MariaDB its `rollback`, `with_transaction` and `populate` work around caqti-driver-mariadb 3.1 (autocommit left off
 after a rollback; `populate` not rolling back a failing row and committing the transaction it is called in), so
 the whole `Caqti_lwt.CONNECTION` interface is safe to use. Only connections taken from `Pool.fetch`'s Caqti pool
-are the driver's own; pass those through `Veins.Connection.fixed`.
+are the driver's own; pass those through `Veins.Connection.fixed ~driver:(module Veins_postgresql.Driver)` (or
+`Veins_mariadb.Driver`). On PostgreSQL that returns a connection lost while a statement waits for its answer as an
+`Error`, which caqti-driver-postgresql 3.1 raises as `Postgresql.Error`.
 
 `populate` inserts all rows or none, and joins the transaction of a transaction context. Its table and column
 names go into the SQL as they are, like the fragments of `Veins.Dialect`: never build them from user input.

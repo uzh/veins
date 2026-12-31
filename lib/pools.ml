@@ -269,6 +269,15 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
     Caqti_lwt_unix.connect_pool ~pool_config ~post_connect (Entity.Url.to_connect_uri url)
   ;;
 
+  let driver = (module Config.Driver : Driver.Sig)
+
+  let fixed_connection key connection =
+    let url =
+      Pools_tbl.find_opt pools key |> CCOption.map (fun (entry : entry) -> entry.url)
+    in
+    Connection.fixed ~driver ?url connection
+  ;;
+
   let failed { key; _ } error =
     Error.Failed (Error.failure ~login:(Key.login key) (fst key) error)
   ;;
@@ -462,21 +471,25 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
      of the next waiter): once it is served, it returns the connection
      unused. *)
   let use_pool ?quiet ?request ?role key pool f =
+    let use f =
+      let borrow f = Caqti_lwt_unix.Pool.use f pool in
+      match Pools_tbl.find_opt pools key with
+      | None -> borrow f
+      | Some { url; _ } -> Connection.Internal.connecting ~driver ~url borrow f
+    in
     match options.Pool_options.acquire_timeout with
-    | None -> Caqti_lwt_unix.Pool.use f pool
+    | None -> use f
     | Some timeout ->
       let acquired, wake = Lwt.wait () in
       let abandoned = ref false in
       let used =
-        Caqti_lwt_unix.Pool.use
-          (fun connection ->
-             if !abandoned
-             then Lwt_result.return None
-             else (
-               Lwt.wakeup_later wake ();
-               let%lwt result = f connection in
-               Lwt_result.return (Some result)))
-          pool
+        use (fun connection ->
+          if !abandoned
+          then Lwt_result.return None
+          else (
+            Lwt.wakeup_later wake ();
+            let%lwt result = f connection in
+            Lwt_result.return (Some result)))
       in
       let result () =
         match%lwt used with
@@ -707,7 +720,7 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
         Lwt_list.fold_left_s
           (fun result url ->
              match result with
-             | Ok () -> Connection.test ~post_connect url
+             | Ok () -> Connection.test ~driver ~post_connect url
              | Error (_ : Error.t) -> Lwt.return result)
           (Ok ())
           urls
@@ -754,7 +767,7 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
         let raised_by_f = ref None in
         let run connection =
           Lwt.catch
-            (fun () -> f (Connection.fixed connection))
+            (fun () -> f (fixed_connection key connection))
             (fun exn ->
                raised_by_f := Some exn;
                Lwt.reraise exn)
@@ -818,7 +831,8 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
       let%lwt key, pool =
         statement_pool ?request ~role (Ctx.label ctx) (Entity.Role.login (Ctx.role ctx))
       in
-      use_pool ?request ~role key pool (fun connection -> f (Connection.fixed connection))
+      use_pool ?request ~role key pool (fun connection ->
+        f (fixed_connection key connection))
       |> settle ?request ~role ~needs key pool
   ;;
 
@@ -873,7 +887,9 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
 
   (* The connection may come from elsewhere than veins: fix it (again). *)
   let connection_transaction connection fn =
-    let (module Connection : Caqti_lwt.CONNECTION) = Connection.fixed connection in
+    let (module Connection : Caqti_lwt.CONNECTION) =
+      Connection.fixed ~driver connection
+    in
     Connection.with_transaction fn
   ;;
 
@@ -909,7 +925,7 @@ module Make_with_options (Config : Pools_sig.ConfigSig) (Options : Pools_sig.Opt
     let role = Entity.Role.name role in
     let%lwt key, pool = statement_pool ~role label login in
     use_pool ~role key pool (fun connection ->
-      f (Connection.fixed connection) |> Lwt_result.ok)
+      f (fixed_connection key connection) |> Lwt_result.ok)
     |> settle ~role key pool
   ;;
 
