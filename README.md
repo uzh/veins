@@ -670,7 +670,7 @@ release. dune-release reads the version from the first heading of `CHANGELOG.md`
 `## [X.Y.Z] - date` with its link as a reference at the bottom.
 
 CI's `opam package` jobs test the package like opam-repository's CI will: installed by opam from an archive, without a
-database, on Debian with OCaml 5.5, and with OCaml 5.2 and 5.0 and the oldest dependencies `veins.opam` allows; then
+database, on Debian with OCaml 5.5, and with OCaml 5.0 and the oldest dependencies `veins.opam` allows; then
 an application of its own (`test/package`) uses it. A release waits for them. opam-repository's CI covers more OCaml
 versions, distributions and architectures.
 

@@ -292,7 +292,7 @@ jobs:
         run: |
           docker run --rm --volume "$PWD:/veins:ro" --workdir /veins "ocaml/opam:${{ matrix.image }}" bash -c '
             set -e
-            sudo ln -f /usr/bin/opam-2.6 /usr/bin/opam
+            sudo ln -f "$(ls /usr/bin/opam-2.* | sort -V | tail -n 1)" /usr/bin/opam
             opam init --reinit --no-setup
             opam repository set-url default https://opam.ocaml.org
             opam update --depexts
